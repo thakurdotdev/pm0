@@ -39,6 +39,7 @@ import (
 	"github.com/pm0/pm0/internal/config"
 	"github.com/pm0/pm0/internal/cron"
 	"github.com/pm0/pm0/internal/machine"
+	"github.com/pm0/pm0/internal/proc"
 )
 
 // View is the per-app state the daemon hands the reconciler each sync.
@@ -337,16 +338,21 @@ func (rn *runner) triggerRestart(reason string) {
 
 // runProbe executes one health check through /bin/sh -c with a timeout.
 // Env carries the app identity; cwd matches the child's cwd resolution.
+// proc.RunCommand (not cmd.Run): the daemon's reaper owns waitpid, so
+// exec.Cmd.Wait would intermittently lose the exit status and report a
+// passing probe as failed; on timeout the probe's whole process group is
+// killed, not just the shell.
 func (rn *runner) runProbe(timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", rn.cfg.HealthCheckCmd)
+	cmd := exec.Command("/bin/sh", "-c", rn.cfg.HealthCheckCmd)
 	cmd.Dir = rn.root
 	cmd.Env = append(os.Environ(),
 		"PM0_APP_NAME="+rn.cfg.Name,
 		"PM0_PM_ID="+strconv.Itoa(rn.id),
 	)
-	return cmd.Run()
+	_, err := proc.RunCommand(ctx, cmd, false)
+	return err
 }
 
 // appRoot resolves the app cwd the same way the child sees it: explicit

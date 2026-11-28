@@ -313,3 +313,72 @@ func TestPMIDReusesIdsAboveHighestLive(t *testing.T) {
 		t.Fatalf("after deleting the newest apps, got id %d, want 10", id)
 	}
 }
+
+// A slow kill path (an app that ignores its kill signal and rides out the
+// whole kill_timeout) must not hold the registry: List/Describe and
+// commands for other apps stay responsive while the stop is in flight.
+func TestSlowStopDoesNotBlockRegistry(t *testing.T) {
+	s := newSupervisor(t)
+
+	cfg := harness.SleepConfig(harness.UniqueName("sup-slow"))
+	cfg.Args = append(cfg.Args, "--ignore-sigterm")
+	cfg.KillSignal = "SIGTERM"
+	cfg.KillTimeout = 1500 * time.Millisecond
+	cfg, barrier := harness.WithSignalBarrier(cfg)
+	slow, err := s.StartApp(cfg)
+	if err != nil {
+		t.Fatalf("StartApp(slow): %v", err)
+	}
+	harness.WaitBarrier(t, barrier, 5*time.Second) // SIGTERM ignore installed
+	other := startSleep(t, s, harness.UniqueName("sup-other"))
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Stop(strconv.Itoa(slow)) }()
+	// Let the stop enter its kill path.
+	harness.WaitFor(t, 2*time.Second, "slow app stopping", func() bool {
+		v, ok := s.Describe(strconv.Itoa(slow))
+		return ok && v.Runtime.Status == machine.StatusStopping
+	})
+
+	t0 := time.Now()
+	if n := len(s.List()); n != 2 {
+		t.Fatalf("List during slow stop: %d apps, want 2", n)
+	}
+	if err := s.Restart(strconv.Itoa(other)); err != nil {
+		t.Fatalf("Restart(other) during slow stop: %v", err)
+	}
+	if d := time.Since(t0); d > 700*time.Millisecond {
+		t.Fatalf("registry blocked %s behind an unrelated kill path", d)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatalf("Stop(slow): %v", err)
+	}
+}
+
+// Concurrent deletes of one app: exactly one wins, the other reports
+// not-found (never a hang, never a leaked registry entry).
+func TestConcurrentDeleteSameApp(t *testing.T) {
+	s := newSupervisor(t)
+	id := startSleep(t, s, harness.UniqueName("sup-dd"))
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { errs <- s.Delete(strconv.Itoa(id)) }()
+	}
+	var nilCount, notFound int
+	for i := 0; i < 2; i++ {
+		switch err := <-errs; {
+		case err == nil:
+			nilCount++
+		case errors.Is(err, ErrNotFound):
+			notFound++
+		default:
+			t.Fatalf("unexpected delete error: %v", err)
+		}
+	}
+	if nilCount != 1 || notFound != 1 {
+		t.Fatalf("want one success and one not-found, got %d/%d", nilCount, notFound)
+	}
+	if n := len(s.List()); n != 0 {
+		t.Fatalf("registry not empty after delete: %d", n)
+	}
+}

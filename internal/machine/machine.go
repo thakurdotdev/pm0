@@ -956,8 +956,18 @@ func (a *App) Snapshot() Snapshot {
 	}
 }
 
-// Config returns the app's resolved configuration.
-func (a *App) Config() config.App { return a.cfg }
+// Config returns the app's resolved configuration. Locked: UpdateEnv
+// replaces cfg.Env on the actor goroutine while registry readers copy the
+// struct from theirs (an unlocked copy was a data race on the map header).
+func (a *App) Config() config.App {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg
+}
+
+// Name returns the app name without copying the whole config. cfg.Name is
+// immutable after construction (only Env is ever replaced), so no lock.
+func (a *App) Name() string { return a.cfg.Name }
 
 // ID returns the pm_id.
 func (a *App) ID() int { return a.id }

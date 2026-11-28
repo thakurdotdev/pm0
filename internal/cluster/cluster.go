@@ -30,6 +30,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pm0/pm0/internal/proc"
 )
 
 // PreloadName is the preload file inside PM0_HOME.
@@ -180,7 +182,10 @@ func CheckNodeVersion(bin string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	// proc.RunCommand, not cmd.Output: this runs inside the daemon, whose
+	// reaper owns waitpid — exec.Cmd.Wait could lose the exit status and
+	// fail a perfectly good node with "no child processes".
+	out, err := proc.RunCommand(ctx, exec.Command(bin, "--version"), true)
 	if err != nil {
 		return fmt.Errorf("cluster: exec_mode cluster requires node >= %s: cannot probe %q (--version): %v",
 			MinNodeVersion, bin, err)

@@ -24,6 +24,7 @@ import (
 	_ "net/http/pprof" // opt-in: PM0_PPROF_ADDR serves /debug/pprof on 127.0.0.1
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,7 +33,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	v1 "github.com/pm0/pm0/api/v1"
 	"github.com/pm0/pm0/internal/cluster"
@@ -164,7 +167,10 @@ func (s *Server) Run() error {
 		return fmt.Errorf("daemon: chmod socket: %w", err)
 	}
 
-	gs := grpc.NewServer()
+	gs := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(recoverUnary),
+		grpc.ChainStreamInterceptor(recoverStream),
+	)
 	v1.RegisterDaemonServer(gs, s)
 
 	// Re-exec boot: re-adopt the persisted app set (children survived).
@@ -197,6 +203,32 @@ func (s *Server) Run() error {
 	}()
 
 	return gs.Serve(lis)
+}
+
+// recoverUnary / recoverStream turn a handler panic into an Internal error
+// instead of a daemon crash. grpc-go does not recover handler panics, and
+// a dead daemon leaves every app unsupervised (no restarts, no logs).
+func recoverUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = handlerPanic(info.FullMethod, r)
+		}
+	}()
+	return handler(ctx, req)
+}
+
+func recoverStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = handlerPanic(info.FullMethod, r)
+		}
+	}()
+	return handler(srv, ss)
+}
+
+func handlerPanic(method string, r any) error {
+	fmt.Printf("pm0 daemon: panic in %s: %v\n%s", method, r, debug.Stack())
+	return status.Errorf(codes.Internal, "internal error in %s: %v", method, r)
 }
 
 // takeover timings: a provably-dead owner (pidfile) is unlinked after
@@ -337,13 +369,30 @@ func sortViews(views []supervisor.AppView) {
 	sort.Slice(views, func(i, j int) bool { return views[i].ID < views[j].ID })
 }
 
+// stopAllConcurrency bounds parallel kill paths during shutdown. Each kill
+// path mostly waits (kill_timeout for a slow app), so overlap is what keeps
+// `pm0 kill` / a systemd stop from taking apps × kill_timeout.
+const stopAllConcurrency = 32
+
 // stopAll stops every registered app (KillDaemon non-force, daemon
-// SIGTERM). Errors are swallowed: shutdown must complete even if one kill
-// path reports survivors.
+// SIGTERM). Kill paths run in parallel (bounded): sequentially, 60 apps
+// riding out the default 1.6s kill_timeout would take ~96s — past systemd's
+// default 90s stop timeout, which then SIGKILLs the daemon mid-shutdown.
+// Errors are swallowed: shutdown must complete even if one kill path
+// reports survivors.
 func (s *Server) stopAll() {
+	sem := make(chan struct{}, stopAllConcurrency)
+	var wg sync.WaitGroup
 	for _, v := range s.sup.List() {
-		_ = s.sup.Stop(strconv.Itoa(v.ID))
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			_ = s.sup.Stop(strconv.Itoa(id))
+		}(v.ID)
 	}
+	wg.Wait()
 }
 
 // Ping returns daemon metadata (liveness probe + doctor echo).
