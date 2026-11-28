@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -81,11 +82,26 @@ func (s Source) LatestTag(ctx context.Context) (string, error) {
 	if i < 0 || i+5 >= len(loc) {
 		return "", fmt.Errorf("check latest release: cannot read a tag from redirect %q", loc)
 	}
-	return loc[i+5:], nil
+	tag := loc[i+5:]
+	if !ValidTag(tag) {
+		return "", fmt.Errorf("check latest release: redirect names an invalid tag %q", tag)
+	}
+	return tag, nil
 }
+
+// tagRe is a release tag: v<major>.<minor>.<patch> with an optional
+// pre-release/build suffix. Tags are spliced into download URL paths, so
+// nothing else ("../", "?", "#", "%2f") is accepted.
+var tagRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
+
+// ValidTag reports whether tag is a well-formed release tag.
+func ValidTag(tag string) bool { return tagRe.MatchString(tag) }
 
 // Download fetches one release asset.
 func (s Source) Download(ctx context.Context, tag, asset string) ([]byte, error) {
+	if !ValidTag(tag) {
+		return nil, fmt.Errorf("download %s: invalid release tag %q", asset, tag)
+	}
 	url := fmt.Sprintf("%s/releases/download/%s/%s", s.BaseURL, tag, asset)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

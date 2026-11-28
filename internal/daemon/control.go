@@ -29,6 +29,9 @@ import (
 func (s *Server) StartProcess(ctx context.Context, req *v1.StartProcessRequest) (*v1.StartProcessResponse, error) {
 	resp := &v1.StartProcessResponse{}
 	for _, sp := range req.GetSpecs() {
+		if n := sp.GetInstances(); n > maxInstances {
+			return nil, status.Errorf(codes.InvalidArgument, "start: instances %d exceeds the limit of %d", n, maxInstances)
+		}
 		cfg := specToConfig(sp)
 		if cfg.Script == "" {
 			return nil, status.Error(codes.InvalidArgument, "start: script is required")
@@ -85,6 +88,12 @@ func (s *Server) StartProcess(ctx context.Context, req *v1.StartProcessRequest) 
 	}
 	return resp, nil
 }
+
+// maxInstances caps one app family's size (start -i N, scale +N). It is a
+// sanity bound, not a tuning knob: an unchecked int32 from the API reached
+// make([]config.App, 0, n) and a 2^31 request crashed the daemon (OOM or a
+// handler panic), taking supervision of every app down with it.
+const maxInstances = 4096
 
 // infosFor renders ProcessInfo entries for freshly started ids (monit is
 // zero on first observation — CPU needs two samples).
@@ -215,6 +224,10 @@ func (s *Server) ScaleProcess(ctx context.Context, req *v1.ScaleProcessRequest) 
 	}
 
 	if delta > 0 {
+		if len(instances)+delta > maxInstances {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"scale: %d + %d instances exceeds the limit of %d", len(instances), delta, maxInstances)
+		}
 		// Clone the first instance's config; continue index numbering.
 		maxIdx := -1
 		for _, v := range instances {

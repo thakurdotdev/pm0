@@ -169,9 +169,11 @@ curl -s -X POST http://127.0.0.1:9615/api/v1/processes/web/restart
 curl -s -X POST http://127.0.0.1:9615/api/v1/processes/web/logs/clear
 ```
 
-It has no authentication of its own and is meant to be bound to loopback (or a
-Unix socket) only — your own backend terminates auth and re-exposes it. Full
-contract: [`docs/http-api.md`](docs/http-api.md).
+It is meant to be bound to loopback (or a Unix socket) only — your own backend
+terminates auth and re-exposes it. Browser-originated requests are refused
+unless they are loopback-to-loopback, and setting `PM0_HTTP_TOKEN` requires
+`Authorization: Bearer <token>` on every call (recommended on shared hosts).
+Full contract: [`docs/http-api.md`](docs/http-api.md).
 
 ---
 

@@ -139,6 +139,7 @@ Environment: PM0_HOME overrides ~/.pm0 (state root).
   (localhost; unset by default). PM0_KILL_MODE forces a kill path.
   PM0_HTTP_ADDR=127.0.0.1:9615 (or unix:/path) exposes the local REST API on
   the daemon for dashboards; off by default (see docs/http-api.md).
+  PM0_HTTP_TOKEN=<secret> requires "Authorization: Bearer <secret>" on it.
 `)
 }
 

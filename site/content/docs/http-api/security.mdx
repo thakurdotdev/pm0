@@ -1,24 +1,49 @@
 ---
 title: Security Model
-description: The pm0 HTTP API security model — no built-in auth, loopback-only binding, and how to add authentication in your backend.
+description: The pm0 HTTP API security model — loopback-only binding, the browser-request guard, the optional bearer token, and how to add authentication in your backend.
 ---
 
 <Callout type="warn" title="Read this before exposing anything">
-  The pm0 daemon is a **trusted, unauthenticated control plane**. Whoever can
-  talk to the socket/port can start, stop, and delete processes as the user
-  running the daemon.
+  The pm0 daemon is a **trusted control plane**. Whoever can talk to the
+  socket/port (and holds the token, when one is set) can start, stop, and
+  delete processes as the user running the daemon.
 </Callout>
 
 ## Design principles
 
-The HTTP API is deliberately **unauthenticated**. It is meant to be reachable
-only locally — authentication belongs in your backend, not in a process
-supervisor.
+The HTTP API is meant to be reachable only locally. User-facing
+authentication belongs in your backend, not in a process supervisor; pm0 adds
+two guards so that "local" really means local.
 
-### No built-in auth
+### Browser requests are refused
 
-There are no tokens, no TLS, no API keys. The address space *is* the auth
-boundary.
+Loopback is not a trust boundary for web pages: any site you visit can send a
+`text/plain` POST to `http://127.0.0.1:9615` without a CORS preflight, and DNS
+rebinding can make a page same-origin with the API. pm0 rejects (`403`) any
+request carrying browser markers (`Origin` / `Sec-Fetch-Site`) unless both its
+`Host` and its `Origin` are loopback names (`localhost`, `*.localhost`,
+`127.0.0.0/8`, `::1`). Server-side clients (curl, Node/Bun/Go/Python HTTP
+clients) send neither header and are unaffected.
+
+### Optional bearer token
+
+Any local user can connect to a loopback port. On shared hosts, set
+`PM0_HTTP_TOKEN` (environment, or a line in `$PM0_HOME/config`, which you
+should keep `0600`). Every request must then send
+`Authorization: Bearer <token>`; anything else gets `401`. The daemon logs a
+warning at boot when a TCP bind has no token.
+
+```bash
+# ~/.pm0/config
+PM0_HTTP_ADDR=127.0.0.1:9615
+PM0_HTTP_TOKEN=change-me-to-a-long-random-string   # e.g. openssl rand -hex 32
+```
+
+```bash
+curl -s -H "Authorization: Bearer $PM0_HTTP_TOKEN" http://127.0.0.1:9615/api/v1/processes
+```
+
+There is no TLS: keep the bind on loopback or a Unix socket.
 
 ### Loopback / Unix socket only
 
@@ -61,6 +86,8 @@ When building a dashboard or remote-access layer:
 - ✅ Put a real auth layer (session / JWT / API key) in front of the
   dashboard-facing routes.
 - ✅ Bind the pm0 API to loopback only (`127.0.0.1` or Unix socket).
+- ✅ Set `PM0_HTTP_TOKEN` and send it from your backend, especially on hosts
+  with other users.
 - ✅ Restrict who can `start` / `delete` (those are the most powerful actions).
 - ✅ Consider running the daemon as a dedicated user with its own `PM0_HOME`,
   so the API can only supervise that user's apps.
