@@ -93,11 +93,31 @@ socket. Do **not** bind to `0.0.0.0`.
 
 ## 3. Security model (read this before exposing anything)
 
-- **The daemon is a trusted, unauthenticated control plane.** Whoever can
-  talk to the socket/port can start, stop and delete processes as the user
-  running the daemon.
-- **It has no authentication of its own.** That is deliberate: it is meant to
-  be reachable only locally.
+- **The daemon is a trusted control plane.** Whoever can talk to the
+  socket/port (and holds the token, when one is set) can start, stop and
+  delete processes as the user running the daemon.
+- **Browser requests are refused.** Loopback is not a trust boundary for web
+  pages: any site you visit can send a `text/plain` POST to
+  `http://127.0.0.1:9615` without a CORS preflight, and DNS rebinding can make
+  a page same-origin with the API. pm0 therefore rejects (`403`) any request
+  that carries browser markers (`Origin` / `Sec-Fetch-Site`) unless both its
+  `Host` and its `Origin` are loopback names (`localhost`, `*.localhost`,
+  `127.0.0.0/8`, `::1`). Server-side clients — curl, Node/Bun/Go/Python HTTP
+  clients — send neither header and are unaffected.
+- **Optional bearer token (recommended on shared hosts).** Any local user can
+  connect to a loopback port. Set `PM0_HTTP_TOKEN` (environment, or a
+  `PM0_HTTP_TOKEN=` line in `$PM0_HOME/config` — keep that file `0600`) and
+  every request must send `Authorization: Bearer <token>`; anything else gets
+  `401`. The daemon logs a warning at boot when a TCP bind has no token.
+  Unix-socket binds are protected by the socket's `0600` mode instead.
+
+  ```sh
+  # ~/.pm0/config
+  PM0_HTTP_ADDR=127.0.0.1:9615
+  PM0_HTTP_TOKEN=change-me-to-a-long-random-string   # e.g. openssl rand -hex 32
+
+  curl -s -H "Authorization: Bearer $PM0_HTTP_TOKEN" http://127.0.0.1:9615/api/v1/processes
+  ```
 - **Bind locally.** Use `127.0.0.1:PORT` (loopback only) or
   `unix:/path.sock` (filesystem `0600`). Both are unreachable from the
   network unless a proxy exposes them.
@@ -634,6 +654,8 @@ Bun equivalent: replace the listener with `Bun.serve({ port: 8080, fetch })`.
 - Put a real auth layer (session/JWT/API key) in front of the dashboard-facing
   routes.
 - Bind the process API to loopback only.
+- Set `PM0_HTTP_TOKEN` and send it from your backend, especially on hosts
+  with other users.
 - Restrict who can `start`/`delete` (those are the most powerful actions).
 - Consider running the daemon as a dedicated user with its own `PM0_HOME`, so
   the API can only supervise that user's apps.
@@ -653,8 +675,9 @@ Bun equivalent: replace the listener with `Bun.serve({ port: 8080, fetch })`.
 - **One daemon per `PM0_HOME` per user.** The HTTP API is served by that same
   daemon; there is no separate server. Whoever can reach the bind can control
   every app in that home.
-- **No built-in authentication.** Deliberate — it is a local control plane.
-  Add auth in your backend (§3, §9).
+- **Minimal built-in authentication.** An optional shared bearer token
+  (`PM0_HTTP_TOKEN`) and a browser-request guard (§3). Per-user auth, roles
+  and sessions belong in your backend (§3, §9).
 - **The gRPC API remains the primary contract.** This HTTP layer is a facade
   over the same methods; anything not exposed here (e.g. `UpdateDaemon`,
   `KillDaemon`) is intentionally left to the CLI/SDK.

@@ -14,7 +14,9 @@
 // with a PM0_HTTP_ADDR line in $PM0_HOME/config (what the installer writes).
 // The intended topology is a co-located backend service (dashboard API)
 // talking to this on the same host and re-exposing it with its own auth —
-// never a public bind. See docs/http-api.md for the full contract.
+// never a public bind. Browser-originated requests are refused unless they
+// are loopback-to-loopback, and PM0_HTTP_TOKEN optionally requires a bearer
+// token (httpGuard). See docs/http-api.md for the full contract.
 //
 // Routes (all under /api/v1):
 //
@@ -43,12 +45,14 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -88,14 +92,31 @@ func httpAPIAddr() (string, bool) {
 // are tiny; anything larger is a mistake worth rejecting early.
 const maxBodyBytes = 1 << 20
 
+// httpTokenEnv optionally requires bearer-token auth on every HTTP API
+// request ("Authorization: Bearer <token>"). Env wins over the
+// PM0_HTTP_TOKEN line in $PM0_HOME/config; unset means no token.
+const httpTokenEnv = "PM0_HTTP_TOKEN"
+
+// httpAPIToken resolves the optional API token (env, then config).
+func httpAPIToken() string {
+	if v := strings.TrimSpace(os.Getenv(httpTokenEnv)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(store.ConfigValue(httpTokenEnv))
+}
+
 // serveHTTP binds addr and serves the REST API until the listener fails.
 func (s *Server) serveHTTP(addr string) error {
 	lis, err := httpListener(addr)
 	if err != nil {
 		return err
 	}
+	token := httpAPIToken()
+	if token == "" && !strings.HasPrefix(addr, "unix:") {
+		fmt.Printf("pm0 daemon: warning: http api on %s has no %s set: any local user can control every app\n", addr, httpTokenEnv)
+	}
 	srv := &http.Server{
-		Handler:           s.httpHandler(),
+		Handler:           httpGuard(s.httpHandler(), token),
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: log streaming is long-lived. IdleTimeout only
 		// closes truly idle keep-alive connections.
@@ -110,7 +131,11 @@ func (s *Server) serveHTTP(addr string) error {
 func httpListener(addr string) (net.Listener, error) {
 	if strings.HasPrefix(addr, "unix:") {
 		path := strings.TrimPrefix(addr, "unix:")
-		_ = os.Remove(path) // stale socket from a previous run
+		// Stale socket from a previous run. Only ever unlink a SOCKET: a
+		// mistyped path must not delete a regular file.
+		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.Remove(path)
+		}
 		lis, err := net.Listen("unix", path)
 		if err != nil {
 			return nil, fmt.Errorf("http api: listen unix %s: %w", path, err)
@@ -122,6 +147,76 @@ func httpListener(addr string) (net.Listener, error) {
 		return lis, nil
 	}
 	return net.Listen("tcp", addr)
+}
+
+// httpGuard is the access layer in front of every route.
+//
+// Browser guard (always on): loopback is not a trust boundary for web
+// pages. Any site the user visits can POST a text/plain body to
+// http://127.0.0.1:<port> without a CORS preflight — and the handlers parse
+// bodies as JSON regardless of Content-Type, so that was a drive-by "start
+// /bin/sh -c ..." — and DNS rebinding makes such a page same-origin with
+// the API. Browsers always identify themselves (Origin on every non-GET,
+// Sec-Fetch-Site on every request in current engines); server-side clients
+// (curl, backend SDKs) send neither and are unaffected. A browser request
+// is only served when both its Host and its Origin are loopback names
+// (a local dashboard talking to a local daemon).
+//
+// Token (opt-in, PM0_HTTP_TOKEN): when set, every request must carry
+// "Authorization: Bearer <token>" — the protection against other local
+// users, who can reach a loopback port as easily as the owner can.
+func httpGuard(next http.Handler, token string) http.Handler {
+	want := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !browserRequestAllowed(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin browser requests are not allowed"})
+			return
+		}
+		if len(want) > 0 {
+			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(got)), want) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="pm0"`)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing or invalid bearer token"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// browserRequestAllowed reports whether r is a non-browser request, or a
+// browser request whose Host and Origin are both loopback (see httpGuard).
+func browserRequestAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	site := r.Header.Get("Sec-Fetch-Site")
+	if origin == "" && site == "" {
+		return true // not a browser
+	}
+	if site == "cross-site" || !isLoopbackHost(r.Host) {
+		return false // cross-site page, or a rebound DNS name
+	}
+	if origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !isLoopbackHost(u.Host) {
+			return false // includes the opaque "null" origin
+		}
+	}
+	return true
+}
+
+// isLoopbackHost reports whether a host[:port] names this machine's
+// loopback: localhost, *.localhost, or a loopback IP literal.
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // httpHandler wires the routes. Go 1.22+ ServeMux method+wildcard patterns

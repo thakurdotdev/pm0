@@ -9,10 +9,11 @@
 // registered apps, and `start` allocates the LOWEST unused id — deleting an
 // app frees its id for reuse, exactly like pm2.
 //
-// Concurrency: registry operations are serialized under one mutex; a Stop
-// or Delete holds it while the kill path runs (bounded by kill_timeout +
-// grace). This matches pm2's effectively serialized per-daemon command
-// handling and keeps M1 simple; the M2 daemon can shard later if needed.
+// Concurrency: registry mutations (id allocation, register, remove) are
+// serialized under one mutex. Commands that run a kill path (stop,
+// restart, delete) resolve the app under the lock and then run on the
+// app's own mailbox actor WITHOUT it, so a slow stop never blocks list,
+// describe, or commands aimed at other apps.
 package supervisor
 
 import (
@@ -237,26 +238,36 @@ func (s *Supervisor) RestartWithEnv(identifier string, env map[string]string) er
 }
 
 // Delete stops an app, retires its actor, and frees its pm_id.
+//
+// The kill path (bounded by kill_timeout + grace) runs OUTSIDE the
+// registry lock: the actor serializes commands per app on its own, and
+// holding s.mu across it froze every List/Describe (`pm0 status`, the HTTP
+// list, the ops loop) for the whole stop. The entry stays registered — and
+// its pm_id reserved — until the actor has retired; it is then removed only
+// if the slot still holds this incarnation.
 func (s *Supervisor) Delete(identifier string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	app, err := s.resolveLocked(identifier)
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	id := app.ID()
-	if err := app.Delete(); err != nil {
-		// Kill path failed: the actor still exits (Delete always tears
-		// down). Remove the entry so the id is not leaked either way.
+	// Kill path failure: the actor still exits (Delete always tears down),
+	// so the entry is removed either way and the id is never leaked.
+	derr := app.Delete()
+	s.mu.Lock()
+	if s.apps[id] == app {
 		delete(s.apps, id)
 		delete(s.serials, id)
 		s.bumpVersionLocked()
-		return err
 	}
-	delete(s.apps, id)
-	delete(s.serials, id)
-	s.bumpVersionLocked()
-	return nil
+	s.mu.Unlock()
+	if errors.Is(derr, machine.ErrRetired) {
+		// A concurrent delete retired it first.
+		return fmt.Errorf("%w: pm_id %d", ErrNotFound, id)
+	}
+	return derr
 }
 
 // maxIDLocked returns the highest pm_id in use, or -1 when the registry is
@@ -278,13 +289,7 @@ func (s *Supervisor) maxIDLocked() int {
 
 // Signal forwards sig to an app's tree (numeric pm_id or name).
 func (s *Supervisor) Signal(identifier string, sig syscall.Signal) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, err := s.resolveLocked(identifier)
-	if err != nil {
-		return err
-	}
-	return app.Signal(sig)
+	return s.withApp(identifier, func(a *machine.App) error { return a.Signal(sig) })
 }
 
 // List returns every registered app (config + runtime snapshot), ordered
@@ -332,15 +337,26 @@ func (s *Supervisor) TreePids(id int) []int {
 	return app.TreePids()
 }
 
-// withApp resolves and runs op under the registry lock.
+// withApp resolves identifier under the registry lock, then runs op
+// WITHOUT it. Ops (stop/restart/signal) go through the app's mailbox
+// actor, which serializes them per app; holding s.mu across a kill path
+// (kill_timeout + grace) used to stall every List/Describe and every
+// command for unrelated apps. An app retired concurrently (deleted between
+// resolve and op) reports not-found.
 func (s *Supervisor) withApp(identifier string, op func(*machine.App) error) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	app, err := s.resolveLocked(identifier)
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	return op(app)
+	if err := op(app); err != nil {
+		if errors.Is(err, machine.ErrRetired) {
+			return fmt.Errorf("%w: %q", ErrNotFound, identifier)
+		}
+		return err
+	}
+	return nil
 }
 
 // resolveLocked maps an identifier to an app: a numeric string matches a
@@ -359,7 +375,7 @@ func (s *Supervisor) resolveLocked(identifier string) (*machine.App, error) {
 	}
 	var best *machine.App
 	for _, app := range s.apps {
-		if app.Config().Name == identifier && (best == nil || app.ID() < best.ID()) {
+		if app.Name() == identifier && (best == nil || app.ID() < best.ID()) {
 			best = app
 		}
 	}
@@ -572,18 +588,19 @@ func (s *Supervisor) retireParked(id int, old *machine.App) error {
 // rollbackReload deletes only this roll's replacement and restores the old
 // incarnation and registration serial under the same lock. If a user already
 // changed the slot, leave its successor alone and retire the parked worker.
+// The slot swap is atomic under s.mu; the replacement's kill path runs after
+// the lock is released (the old incarnation is already serving at id).
 func (s *Supervisor) rollbackReload(id int, old, replacement *machine.App) error {
 	s.mu.Lock()
 	if s.apps[id] != replacement {
 		s.mu.Unlock()
 		return s.retireParked(id, old)
 	}
-	err := replacement.Delete()
 	s.apps[id] = old
 	s.serials[id] = s.serials[parkKey(id)]
 	delete(s.apps, parkKey(id))
 	delete(s.serials, parkKey(id))
 	s.bumpVersionLocked()
 	s.mu.Unlock()
-	return err
+	return replacement.Delete()
 }

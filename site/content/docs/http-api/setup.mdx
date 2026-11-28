@@ -65,8 +65,9 @@ yourself.
 | Disable | `off` | Also `none`, `disabled`, `false`, `0` |
 
 <Callout type="warn" title="Never bind to 0.0.0.0">
-  The daemon has no authentication. Binding to a public interface exposes
-  full process control to anyone who can reach the port.
+  The API is plain HTTP with, at most, a shared bearer token
+  (`PM0_HTTP_TOKEN`). Binding to a public interface exposes full process
+  control to anyone who can reach the port (and sniff or guess the token).
 </Callout>
 
 ## Running as a systemd service

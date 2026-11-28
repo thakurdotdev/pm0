@@ -436,3 +436,23 @@ func TestHTTPAPIAddrResolution(t *testing.T) {
 		t.Fatalf("env over config = (%q,%v), want on 127.0.0.1:7777", addr, on)
 	}
 }
+
+// An absurd instance count or scale delta is rejected up front: it used to
+// reach make([]config.App, 0, n) and take the whole daemon down.
+func TestHTTPInstanceBounds(t *testing.T) {
+	_, _, ts := startHTTP(t)
+	code, body := httpDo(t, http.MethodPost, ts.URL+"/api/v1/processes",
+		`{"script":"`+harness.SleepConfig("x").Script+`","name":"huge","instances":2147483647}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "limit") {
+		t.Fatalf("huge instances: %d %s", code, body)
+	}
+	code, body = httpDo(t, http.MethodPost, ts.URL+"/api/v1/processes",
+		`{"script":"`+harness.SleepConfig("x").Script+`","name":"bounded"}`)
+	if code != http.StatusOK {
+		t.Fatalf("start: %d %s", code, body)
+	}
+	code, body = httpDo(t, http.MethodPost, ts.URL+"/api/v1/processes/bounded/scale", `{"delta":2147483647}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "limit") {
+		t.Fatalf("huge scale: %d %s", code, body)
+	}
+}

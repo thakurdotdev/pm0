@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -149,6 +150,9 @@ type Route struct {
 	rotations uint64
 	subs      map[*Sub]struct{}
 	closed    bool
+	// nsubs mirrors len(subs) (written under mu) so the pump can pick its
+	// ingest path without taking the lock.
+	nsubs atomic.Int32
 
 	quit chan struct{}
 	wake chan struct{} // subscriber-attach signal: pumps snap back to base cadence
@@ -230,6 +234,7 @@ func (r *Route) Subscribe() *Sub {
 		return s
 	}
 	r.subs[s] = struct{}{}
+	r.nsubs.Store(int32(len(r.subs)))
 	r.mu.Unlock()
 	// Nudge idle pumps back to the base cadence so the new subscriber
 	// sees live lines promptly (non-blocking; data arrival snaps pumps
@@ -264,6 +269,7 @@ func (r *Route) unsubscribe(s *Sub) {
 		return
 	}
 	delete(r.subs, s)
+	r.nsubs.Store(int32(len(r.subs)))
 	close(s.ch)
 }
 
@@ -347,11 +353,147 @@ func (r *Route) Close() {
 		subs = append(subs, s)
 	}
 	r.subs = make(map[*Sub]struct{})
+	r.nsubs.Store(0)
 	r.mu.Unlock()
 	for _, s := range subs {
 		close(s.ch)
 	}
 	r.wg.Wait()
+}
+
+// ingest delivers one pump batch: chunk holds complete, newline-terminated
+// lines. With a live subscriber every line is materialized and fanned out
+// (appendLines). Without one — the steady state for a supervised fleet —
+// only the lines that can SURVIVE in the ring are turned into strings: a
+// 10 MiB flood batch is ~10^5 lines, yet the ring keeps at most RingLines
+// lines / RingBytes bytes of it, so allocating (and immediately evicting)
+// every other line was pure GC churn. The result is identical to pushing
+// every line: the ring is always the longest suffix of history within both
+// bounds, skipped lines consume their Seq numbers, and they are counted as
+// evicted (and truncated, when over MaxLineBytes) exactly as before (I8).
+func (r *Route) ingest(chunk []byte, st Stream, at time.Time) {
+	if len(chunk) == 0 {
+		return
+	}
+	if r.nsubs.Load() == 0 {
+		plan := r.planTail(chunk)
+		r.mu.Lock()
+		if len(r.subs) == 0 {
+			r.applyTailLocked(plan, st, at)
+			r.mu.Unlock()
+			return
+		}
+		// A subscriber attached mid-batch: it is owed every line.
+		r.mu.Unlock()
+	}
+	lines, _, _ := SplitCompleteConsumed(chunk)
+	r.appendLines(lines, st, at)
+}
+
+// tailPlan is the outcome of planTail: the ring-surviving suffix of a
+// batch (materialized, oldest first) plus counts for the skipped head.
+type tailPlan struct {
+	survivors        []string
+	survivorsTrunc   int // survivors longer than MaxLineBytes
+	skipped          int // head lines that cannot survive the batch
+	skippedTruncated int // of those, lines longer than MaxLineBytes
+}
+
+// storedLen is a line's ring footprint after MaxLineBytes truncation.
+func (r *Route) storedLen(n int) int {
+	if n > r.opts.MaxLineBytes {
+		return r.opts.MaxLineBytes + len(truncSuffix)
+	}
+	return n
+}
+
+const truncSuffix = "...[truncated]"
+
+// planTail walks chunk backwards to find the longest suffix of lines that
+// fits the ring bounds (at least one line, matching pushRing, which always
+// admits the newest entry), then counts the head without allocating. Runs
+// without the route lock: it only reads opts and the caller's chunk.
+func (r *Route) planTail(chunk []byte) tailPlan {
+	var p tailPlan
+	end := len(chunk) - 1 // index of the final '\n'
+	var budget int64
+	n := 0
+	for end >= 0 {
+		start := bytes.LastIndexByte(chunk[:end], '\n') + 1
+		sz := int64(r.storedLen(end - start))
+		if n > 0 && (n >= r.opts.RingLines || budget+sz > r.opts.RingBytes) {
+			break
+		}
+		budget += sz
+		n++
+		end = start - 1
+	}
+	head, tail := chunk[:end+1], chunk[end+1:]
+
+	// Head: count lines (and over-long ones) with memchr, no allocation.
+	for len(head) > 0 {
+		i := bytes.IndexByte(head, '\n')
+		if i > r.opts.MaxLineBytes {
+			p.skippedTruncated++
+		}
+		p.skipped++
+		head = head[i+1:]
+	}
+
+	// Tail: materialize, truncating ring-side and sharing the string of
+	// consecutive duplicates (see SplitCompleteConsumed).
+	p.survivors = make([]string, 0, n)
+	var prev []byte
+	for len(tail) > 0 {
+		i := bytes.IndexByte(tail, '\n')
+		line := tail[:i]
+		switch {
+		case len(p.survivors) > 0 && len(line) > 0 && bytes.Equal(line, prev):
+			p.survivors = append(p.survivors, p.survivors[len(p.survivors)-1])
+			if len(line) > r.opts.MaxLineBytes {
+				p.survivorsTrunc++
+			}
+		case len(line) > r.opts.MaxLineBytes:
+			p.survivors = append(p.survivors, string(line[:r.opts.MaxLineBytes])+truncSuffix)
+			p.survivorsTrunc++
+		default:
+			p.survivors = append(p.survivors, string(line))
+		}
+		prev = line
+		tail = tail[i+1:]
+	}
+	return p
+}
+
+// applyTailLocked commits a tailPlan: the skipped head is accounted as
+// lines that were pushed and evicted within the batch, then the survivors
+// enter the ring. Caller holds r.mu and has verified there are no subs.
+func (r *Route) applyTailLocked(p tailPlan, st Stream, at time.Time) {
+	if r.closed {
+		return
+	}
+	r.seq += uint64(p.skipped)
+	r.evicted += uint64(p.skipped)
+	evicted := p.skipped
+	if p.skipped > 0 && r.count > 0 {
+		// The ring is a CONTIGUOUS suffix of history: once part of this
+		// batch could not survive, nothing older can either (a short old
+		// line must not outlive a newer skipped one).
+		evicted += r.count
+		r.evicted += uint64(r.count)
+		r.head, r.count, r.ringLen = 0, 0, 0
+	}
+	if trunc := p.skippedTruncated + p.survivorsTrunc; trunc > 0 {
+		r.truncated += uint64(trunc)
+		r.notify("truncated", st, trunc)
+	}
+	for _, data := range p.survivors {
+		r.seq++
+		evicted += r.pushRing(Entry{Stream: st, At: at, Data: data, Seq: r.seq})
+	}
+	if evicted > 0 {
+		r.notify("evicted", st, evicted)
+	}
 }
 
 // append fans captured lines into the ring and the subscribers. Called
@@ -369,7 +511,7 @@ func (r *Route) appendLines(lines []string, st Stream, at time.Time) {
 	for i := range lines {
 		data := lines[i]
 		if len(data) > r.opts.MaxLineBytes {
-			data = data[:r.opts.MaxLineBytes] + "...[truncated]"
+			data = data[:r.opts.MaxLineBytes] + truncSuffix
 			r.truncated++
 			r.notify("truncated", st, 1)
 		}
@@ -565,17 +707,16 @@ func (r *Route) pump(path string, st Stream) {
 		}
 		snapBack()
 		var noff int64
-		var lines []string
-		var partial []byte
+		var chunk, partial []byte
 		var rerr error
-		noff, lines, buf, partial, rerr = readNewIntoPrefix(capturePath, offset, buf, carry)
+		noff, chunk, buf, partial, rerr = readNewChunk(capturePath, offset, buf, carry)
 		if rerr != nil {
 			offset = 0 // vanished between the stat and the open
 			continue
 		}
 		offset = noff
-		if len(lines) > 0 {
-			r.appendLines(lines, st, time.Now())
+		if len(chunk) > 0 {
+			r.ingest(chunk, st, time.Now())
 			carry = nil // the carried prefix was consumed by the first line
 		}
 		if archive != "" {
@@ -707,6 +848,19 @@ func readNewInto(path string, off int64, buf []byte) (int64, []string, []byte, e
 // prefix is an incomplete line from a previous rotated file. Incomplete
 // bytes in the current file remain unconsumed and are re-read next tick.
 func readNewIntoPrefix(path string, off int64, buf, prefix []byte) (int64, []string, []byte, []byte, error) {
+	noff, chunk, buf, partial, err := readNewChunk(path, off, buf, prefix)
+	if err != nil || len(chunk) == 0 {
+		return noff, nil, buf, partial, err
+	}
+	lines, _, _ := SplitCompleteConsumed(chunk)
+	return noff, lines, buf, partial, nil
+}
+
+// readNewChunk is the pump's read: it returns the complete-line region
+// (prefix included) as a slice of buf — valid until buf is reused on the
+// next call — plus the trailing partial line. Splitting is left to the
+// caller, which may only need the ring-surviving tail (Route.ingest).
+func readNewChunk(path string, off int64, buf, prefix []byte) (int64, []byte, []byte, []byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return off, nil, buf, nil, err
@@ -742,8 +896,13 @@ func readNewIntoPrefix(path string, off int64, buf, prefix []byte) (int64, []str
 			return off, nil, buf, nil, rerr
 		}
 	}
-	lines, partial, consumed := SplitCompleteConsumed(buf[:got])
-	return off + int64(max(0, consumed-len(prefix))), lines, buf, partial, nil
+	data := buf[:got]
+	consumed := bytes.LastIndexByte(data, '\n') + 1
+	var partial []byte
+	if consumed < len(data) {
+		partial = data[consumed:]
+	}
+	return off + int64(max(0, consumed-len(prefix))), data[:consumed], buf, partial, nil
 }
 
 // SplitComplete splits buf into complete (newline-terminated) lines; the

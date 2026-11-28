@@ -159,3 +159,26 @@ func TestHomeEnvOverride(t *testing.T) {
 		t.Errorf("Home() = %q", got)
 	}
 }
+
+func TestLogPathsStayInsideHome(t *testing.T) {
+	t.Setenv("PM0_HOME", t.TempDir())
+	logs := filepath.Join(Home(), LogsDir) + string(filepath.Separator)
+	pids := filepath.Join(Home(), PidsDir) + string(filepath.Separator)
+	for _, name := range []string{"../../etc/evil", "a/b", "..", "web"} {
+		out, errFile, pid := LogPaths(name, 3)
+		cout, cerr, cpid := LogPathsCluster(name, 1, 3)
+		for _, p := range []string{out, errFile, cout, cerr} {
+			if !strings.HasPrefix(p, logs) || strings.ContainsRune(strings.TrimPrefix(p, logs), filepath.Separator) {
+				t.Errorf("name %q: log path %q escapes %s", name, p, logs)
+			}
+		}
+		for _, p := range []string{pid, cpid} {
+			if !strings.HasPrefix(p, pids) || strings.ContainsRune(strings.TrimPrefix(p, pids), filepath.Separator) {
+				t.Errorf("name %q: pid path %q escapes %s", name, p, pids)
+			}
+		}
+	}
+	if out, _, _ := LogPaths("web", 0); out != filepath.Join(logs, "web-out.log") {
+		t.Errorf("plain name changed path: %s", out)
+	}
+}

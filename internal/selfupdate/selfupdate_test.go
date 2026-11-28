@@ -146,3 +146,14 @@ func TestReplaceReadOnlyDir(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotWritable", err)
 	}
 }
+
+func TestValidTag(t *testing.T) {
+	for tag, want := range map[string]bool{
+		"v0.1.9": true, "0.1.9": true, "v1.2.3-rc1": true, "v1.2.3+build.5": true,
+		"": false, "v1.2": false, "v1.2.3/../../evil": false, "v1.2.3?x=1": false, "../v1.2.3": false, "v1.2.3%2f": false,
+	} {
+		if got := ValidTag(tag); got != want {
+			t.Errorf("ValidTag(%q) = %v, want %v", tag, got, want)
+		}
+	}
+}

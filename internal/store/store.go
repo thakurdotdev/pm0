@@ -90,23 +90,46 @@ func ConfigValue(key string) string {
 	return ""
 }
 
-// EnsureHome creates the directory layout. Idempotent.
+// EnsureHome creates the directory layout. Idempotent. New directories are
+// private (0700): the home holds dump.json (app env, secrets included),
+// app logs and the control socket — whose 0600 chmod only lands after the
+// bind, so the directory is what closes that window. Existing directories
+// keep their mode (an operator may have widened it on purpose).
 func EnsureHome() error {
 	for _, d := range []string{Home(), filepath.Join(Home(), LogsDir), filepath.Join(Home(), PidsDir)} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return fmt.Errorf("store: mkdir %s: %w", d, err)
 		}
 	}
 	return nil
 }
 
+// fileSafeName maps an app name onto a single path component for the
+// generated log/pid file names. Names are free-form (pm2 compat), but a
+// "/" in one must never steer a sink outside $PM0_HOME — "../../x" used to
+// write <home>/logs/../../x-out.log. Names without a separator (the
+// overwhelming norm) are unchanged, so existing log paths stay put.
+func fileSafeName(name string) string {
+	if !strings.ContainsAny(name, "/\x00") {
+		return name
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == 0 {
+			return '-'
+		}
+		return r
+	}, name)
+}
+
 // LogPaths fills the compat log/pid sinks (rows 26-28) for one app
-// instance: <name>-out.log / <name>-error.log / <name>-<id>.pid.
+// instance: <name>-out.log / <name>-error.log / <name>-<id>.pid. File names
+// are appended to the directory, never filepath.Join'ed with the name: Join
+// cleans "logs/.." to the home's parent, so a ".." name escaped too.
 func LogPaths(name string, pmid int) (out, errFile, pid string) {
-	base := filepath.Join(Home(), LogsDir, name)
-	return base + "-out.log",
-		filepath.Join(Home(), LogsDir, name+"-error.log"),
-		filepath.Join(Home(), PidsDir, fmt.Sprintf("%s-%d.pid", name, pmid))
+	logs, pids, name := sinkDirs(name)
+	return logs + name + "-out.log",
+		logs + name + "-error.log",
+		pids + fmt.Sprintf("%s-%d.pid", name, pmid)
 }
 
 // LogPathsCluster is the cluster-mode variant (observed PM2 7.0.4: each
@@ -114,10 +137,17 @@ func LogPaths(name string, pmid int) (out, errFile, pid string) {
 // NODE_APP_INSTANCE index — web-out-0.log, web-out-1.log, ...). The pid
 // file stays pm_id-keyed (one live tree per pm_id).
 func LogPathsCluster(name string, instance, pmid int) (out, errFile, pid string) {
-	base := filepath.Join(Home(), LogsDir, name)
-	return fmt.Sprintf("%s-out-%d.log", base, instance),
-		filepath.Join(Home(), LogsDir, fmt.Sprintf("%s-error-%d.log", name, instance)),
-		filepath.Join(Home(), PidsDir, fmt.Sprintf("%s-%d.pid", name, pmid))
+	logs, pids, name := sinkDirs(name)
+	return logs + fmt.Sprintf("%s-out-%d.log", name, instance),
+		logs + fmt.Sprintf("%s-error-%d.log", name, instance),
+		pids + fmt.Sprintf("%s-%d.pid", name, pmid)
+}
+
+// sinkDirs returns the logs/ and pids/ directories (with a trailing
+// separator) and the file-safe form of name.
+func sinkDirs(name string) (logs, pids, safe string) {
+	sep := string(filepath.Separator)
+	return filepath.Join(Home(), LogsDir) + sep, filepath.Join(Home(), PidsDir) + sep, fileSafeName(name)
 }
 
 // Entry is one persisted app: its pm_id plus the resolved config.
