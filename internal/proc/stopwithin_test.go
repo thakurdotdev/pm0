@@ -46,9 +46,10 @@ func TestStopWithinAdoptedLeaderNoExitEvent(t *testing.T) {
 }
 
 // TestStopWithinPastDeadlineForces: a deadline already elapsed skips the
-// graceful window and drives the force path. This is the primitive the
-// reload path uses to spend ONE kill_timeout on the node-IPC 'shutdown'
-// handoff and the signal kill together instead of one budget per phase.
+// graceful window and drives the force path. This is the primitive a
+// shutdown_with_message stop uses to spend ONE kill_timeout on the node-IPC
+// 'shutdown' handoff and the signal kill together instead of one budget
+// per phase.
 func TestStopWithinPastDeadlineForces(t *testing.T) {
 	for _, mode := range killPathsForTest(t) {
 		t.Run(string(mode), func(t *testing.T) {

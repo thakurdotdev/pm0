@@ -41,6 +41,7 @@ func TestEcosystemAppsArray(t *testing.T) {
                       max_memory_restart: '1G',
                       kill_signal: 'SIGTERM',
                       kill_timeout: '2s',
+                      shutdown_with_message: true,
                       merge_logs: true,
                       time: true,
                       log_date_format: 'YYYY-MM-DD',
@@ -84,6 +85,9 @@ func TestEcosystemAppsArray(t *testing.T) {
 	}
 	if a.KillSignal != "SIGTERM" || !a.MergeLogs || !a.Time || a.LogDateFormat != "YYYY-MM-DD" || a.Namespace != "prod" {
 		t.Fatalf("misc echo: %v %v %v %q %q", a.KillSignal, a.MergeLogs, a.Time, a.LogDateFormat, a.Namespace)
+	}
+	if !a.ShutdownWithMessage {
+		t.Fatalf("shutdown_with_message not parsed")
 	}
 	// Rotation defaults survive ecosystem parsing when unset.
 	if a.LogRotateMaxBytes != DefaultRotateMax || a.LogRotateRetain != DefaultRotateRetain {

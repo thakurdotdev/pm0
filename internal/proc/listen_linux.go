@@ -166,14 +166,20 @@ func (l ListenSocket) Shareable() bool {
 	return unix.Bind(fd, sa) == nil
 }
 
-// UnshareableListeners returns the listening sockets held by pids that a
-// second incarnation could not bind concurrently (see Shareable).
-func UnshareableListeners(pids []int) []ListenSocket {
+// Unshareable filters ls down to the sockets a second incarnation could not
+// bind concurrently (see Shareable).
+func Unshareable(ls []ListenSocket) []ListenSocket {
 	var out []ListenSocket
-	for _, ls := range TreeListeners(pids) {
-		if !ls.Shareable() {
-			out = append(out, ls)
+	for _, l := range ls {
+		if !l.Shareable() {
+			out = append(out, l)
 		}
 	}
 	return out
+}
+
+// UnshareableListeners returns the listening sockets held by pids that a
+// second incarnation could not bind concurrently (see Shareable).
+func UnshareableListeners(pids []int) []ListenSocket {
+	return Unshareable(TreeListeners(pids))
 }

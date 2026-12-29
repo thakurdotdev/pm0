@@ -47,6 +47,8 @@ directly and when to go through npm/pnpm/yarn/bun.
 | `--env <name>`       | Apply the `env_<name>` layer from the ecosystem file.              |
 | `--only <names>`     | Start only these apps from an ecosystem file.                      |
 | `--kill-timeout <ms>`| Grace period between SIGINT and SIGKILL (default 1600).            |
+| `--shutdown-with-message` | Stop the app with the `'shutdown'` IPC message instead of SIGINT (PM2 `shutdown_with_message`). |
+| `--listen-timeout <ms>` | How long a reload waits for the replacement to listen before rolling back (default 3000). |
 | `--max-memory-restart <size>` | Auto-restart when RSS exceeds the cap (e.g. `512M`).      |
 | `--no-autorestart`   | Do not restart on unexpected exit.                                 |
 

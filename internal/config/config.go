@@ -121,6 +121,11 @@ type App struct {
 	ListenTimeout time.Duration // row 18 (used in M5)
 	WaitReady     bool          // row 19 (used in M5)
 
+	// ShutdownWithMessage (PM2 shutdown_with_message): the graceful phase
+	// of every stop delivers the node-IPC string 'shutdown' instead of
+	// KillSignal. Off by default, like PM2: apps drain on the signal.
+	ShutdownWithMessage bool
+
 	CronRestart string // row 20 (M5)
 	Watch       bool   // row 21 (M5)
 

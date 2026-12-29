@@ -67,10 +67,10 @@ func (h *Handle) Ready() <-chan struct{} {
 }
 
 // SendShutdown delivers the string "shutdown" over the node-IPC channel —
-// PM2's cluster-reload handoff to the old worker (God/Reload.js: the app
-// is expected to close its server and exit on it; apps that never handle
-// it fall through to the normal kill path). Best effort: a child without
-// a live channel (or one that already died) just skips the graceful phase.
+// the graceful phase of an app that set shutdown_with_message (PM2
+// God.killProcess: the app is expected to close its server and exit on
+// it). It fails for a child without a live channel (adopted, or already
+// dead); the caller then stops the app with the signal.
 func (h *Handle) SendShutdown() error {
 	if h.ipc == nil {
 		return fmt.Errorf("ipc: no channel")
@@ -193,12 +193,12 @@ func (h *Handle) Stop() error {
 
 // StopWithin is Stop with a caller-supplied graceful deadline: the
 // kill_signal -> force window ends at deadline instead of
-// now+kill_timeout. Reload uses it to share ONE kill_timeout budget
-// between the node-IPC 'shutdown' handoff and the signal kill — I5
-// (kill_signal -> kill_timeout -> SIGKILL -> grace) is a TOTAL window,
-// not one window per phase. A deadline already in the past (the handoff
-// consumed the budget) skips straight to the force path. The force and
-// cgroup-cleanup phases below are unchanged and still bounded by
+// now+kill_timeout. A shutdown_with_message stop uses it to share ONE
+// kill_timeout budget between the node-IPC 'shutdown' handoff and the
+// signal kill — I5 (kill_signal -> kill_timeout -> SIGKILL -> grace) is a
+// TOTAL window, not one window per phase. A deadline already in the past
+// (the handoff consumed the budget) skips straight to the force path. The
+// force and cgroup-cleanup phases below are unchanged and still bounded by
 // GracePeriod, so "zero live procs after Stop" (I1) holds either way.
 func (h *Handle) StopWithin(deadline time.Time) error {
 	start := time.Now()

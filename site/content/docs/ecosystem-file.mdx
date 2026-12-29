@@ -67,6 +67,8 @@ module.exports = {
     env_production: { type: "object", description: "Merged over env when using --env production.", default: "{}" },
     max_memory_restart: { type: "string", description: 'Auto-restart when RSS exceeds, e.g. "512M".', default: "off" },
     kill_timeout: { type: "number", description: "Milliseconds between SIGINT and SIGKILL.", default: "1600" },
+    shutdown_with_message: { type: "boolean", description: "Stop the app with process.send('shutdown') instead of SIGINT. The message gets the whole kill_timeout.", default: "false" },
+    listen_timeout: { type: "number", description: "Milliseconds a reload waits for the replacement to listen before rolling back.", default: "3000" },
     out_file: { type: "string", description: "stdout log path (ring buffer).", default: "$PM0_HOME/logs/<name>-out.log" },
     error_file: { type: "string", description: "stderr log path (ring buffer).", default: "$PM0_HOME/logs/<name>-err.log" },
     autorestart: { type: "boolean", description: "Restart on unexpected exit.", default: "true" },

@@ -15,13 +15,43 @@ pm0 reload <name> [flags]
 
 ## How it works
 
-1. Stop worker 0 (SIGINT, up to `kill_timeout`).
-2. Start its replacement and wait until it is online.
-3. Proceed to the next worker — one at a time.
-4. If a replacement fails to come up, **roll back** to the previous workers.
+1. Start a replacement for worker 0 next to it. The old worker keeps serving.
+2. Wait until the replacement has been online for `min_uptime` **and is
+   listening** on the ports the old worker holds, for up to `listen_timeout`
+   (default 3000 ms).
+3. Stop the old worker: SIGINT, up to `kill_timeout`, then SIGKILL — the same
+   path as [`pm0 stop`](/docs/cli/stop).
+4. Proceed to the next worker — one at a time.
+5. If a replacement exits, or is not listening by `listen_timeout`, it is
+   removed and the old worker stays: the reload **rolls back** and reports
+   the error.
 
-Because at least one healthy worker always holds the shared SO_REUSEPORT
-socket, new connections never hit a closed port.
+Because the old worker holds the shared SO_REUSEPORT socket until its
+replacement does, new connections never hit a closed port.
+
+If your app needs more than three seconds to boot, raise `listen_timeout`,
+or the reload rolls back every time.
+
+## Draining in-flight requests
+
+The old worker is told to stop exactly as `pm0 stop` tells it. By default that
+is `kill_signal` (SIGINT), so close the server in a signal handler:
+
+```js
+process.on("SIGINT", () => server.close(() => process.exit(0)));
+```
+
+Apps written for PM2's `shutdown_with_message` receive the `'shutdown'`
+message instead when that option is set (ecosystem field, or
+`--shutdown-with-message` on `pm0 start`):
+
+```js
+process.on("message", (msg) => {
+  if (msg === "shutdown") server.close(() => process.exit(0));
+});
+```
+
+Without the option no message is sent, as in PM2.
 
 ## Flags
 
