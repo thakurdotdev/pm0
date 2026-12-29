@@ -10,6 +10,7 @@
 package daemon
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -17,10 +18,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	v1 "github.com/pm0/pm0/api/v1"
+	"github.com/pm0/pm0/internal/proc"
 	"github.com/pm0/pm0/pkg/client"
 )
 
@@ -345,5 +348,150 @@ func TestDaemonClusterScale(t *testing.T) {
 				t.Fatalf("scale -2 left instance %v, want 0", env["NODE_APP_INSTANCE"])
 			}
 		}
+	}
+}
+
+// writeApp drops a one-off node app into dir and returns its path.
+func writeApp(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatalf("write app: %v", err)
+	}
+	return p
+}
+
+// Ports read from the environment are STRINGS (app.listen(process.env.PORT)
+// is the usual Express shape). Node treats a numeric string as a port, so
+// the preload must too: left unpatched, only the first instance binds and
+// the rest crash-loop on EADDRINUSE.
+func TestDaemonClusterStringPort(t *testing.T) {
+	shapes := map[string]string{
+		"port":      `process.env.TEST_PORT`,
+		"port+host": `process.env.TEST_PORT, '127.0.0.1'`,
+	}
+	for name, args := range shapes {
+		t.Run(name, func(t *testing.T) {
+			_, c := startServer(t)
+			app := writeApp(t, t.TempDir(), "strport.js",
+				`require('http').createServer((q, s) => s.end('served by ' + process.pid)).listen(`+args+`);`)
+			port := freePort(t)
+			startCluster(t, c, app, "strport", port, 2)
+			assertShared(t, c, "strport", port, 2)
+		})
+	}
+}
+
+// listen() with the port omitted or undefined binds a random port in node.
+// The preload rewrites the positional form into an options object, which
+// has no such default: it must spell out port 0 or every instance dies at
+// boot with ERR_INVALID_ARG_VALUE.
+func TestDaemonClusterListenWithoutPort(t *testing.T) {
+	shapes := map[string]string{
+		"no-args":   ``,
+		"undefined": `process.env.NO_SUCH_PORT`,
+	}
+	for name, args := range shapes {
+		t.Run(name, func(t *testing.T) {
+			_, c := startServer(t)
+			app := writeApp(t, t.TempDir(), "anyport.js",
+				`const s = require('http').createServer((q, r) => r.end('ok'));
+s.on('listening', () => console.log('up on ' + s.address().port));
+s.listen(`+args+`);`)
+			startCluster(t, c, app, "anyport", freePort(t), 2)
+			waitFor(t, 15*time.Second, "both instances listening", func() bool {
+				up := 0
+				for _, p := range jlistOf(t, c) {
+					if p["name"] != "anyport" {
+						continue
+					}
+					out, _ := os.ReadFile(fmt.Sprint(p["pm2_env"].(map[string]any)["pm_out_log_path"]))
+					if strings.Contains(string(out), "up on ") {
+						up++
+					}
+				}
+				return up == 2
+			})
+			for _, p := range jlistOf(t, c) {
+				if p["name"] != "anyport" {
+					continue
+				}
+				e := p["pm2_env"].(map[string]any)
+				if e["status"] != "online" || e["restart_time"].(float64) != 0 {
+					t.Fatalf("instance status=%v restart_time=%v, want online/0", e["status"], e["restart_time"])
+				}
+			}
+		})
+	}
+}
+
+// A cluster worker adopted by a fresh daemon image (update re-exec,
+// resurrect after a daemon crash) is relaunched by its new actor when it
+// dies. That relaunch needs the preload like any other launch, or the
+// worker binds without SO_REUSEPORT and crash-loops on EADDRINUSE against
+// its siblings instead of rejoining the pool.
+func TestDaemonClusterAdoptedWorkerRejoinsPool(t *testing.T) {
+	srv, c := startServer(t)
+	app := clusterApp(t, t.TempDir())
+	port := freePort(t)
+	// Adoption scans /proc by app name and ID across all PM0 homes.
+	name := "adopted-" + rand.Text()
+	startCluster(t, c, app, name, port, 2)
+	assertShared(t, c, name, port, 2)
+	original := make(map[int]int)
+	for _, v := range srv.sup.List() {
+		if v.Config.Name == name && v.Runtime.Pid > 0 {
+			original[v.ID] = v.Runtime.Pid
+		}
+	}
+	if len(original) != 2 {
+		t.Fatalf("expected two running workers, got %v", original)
+	}
+	if _, err := c.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	// A fresh daemon image on the same home adopts both running workers.
+	l, err := proc.NewLauncher(proc.ModeAuto)
+	if err != nil {
+		t.Fatalf("relauncher: %v", err)
+	}
+	srv2 := New(l, "test", "testing", false)
+	if started, errored := srv2.adoptOrStartFromDump(); started != 2 || errored != 0 {
+		t.Fatalf("resurrect adopted=%d errored=%d, want 2/0", started, errored)
+	}
+	views := srv2.sup.List()
+	if len(views) != 2 {
+		t.Fatalf("registry after adopt: %d apps, want 2", len(views))
+	}
+	// Verify both identities before allowing cleanup or the crash signal.
+	for _, v := range views {
+		if pid, ok := original[v.ID]; !ok || v.Runtime.Pid != pid {
+			t.Fatalf("unexpected adopted worker id=%d pid=%d, original workers %v", v.ID, v.Runtime.Pid, original)
+		}
+	}
+	t.Cleanup(func() {
+		for _, v := range srv2.sup.List() {
+			_ = srv2.sup.Stop(fmt.Sprint(v.ID))
+		}
+	})
+	victim := views[0]
+	// Crash one adopted worker; its replacement must serve on the shared
+	// port next to the survivor (two distinct pids, the dead one excluded).
+	if err := syscall.Kill(victim.Runtime.Pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill adopted worker: %v", err)
+	}
+	dead := fmt.Sprintf("served by %d", victim.Runtime.Pid)
+	pids := map[string]bool{}
+	waitFor(t, 15*time.Second, "relaunched worker serving on the shared port", func() bool {
+		if ok, _, body := probe(port); ok && body != dead {
+			pids[body] = true
+		}
+		return len(pids) >= 2
+	})
+	v, ok := srv2.sup.Describe(fmt.Sprint(victim.ID))
+	if !ok || v.Runtime.Status != "online" || v.Runtime.RestartTime != 1 {
+		t.Fatalf("relaunched worker: found=%v status=%q restart_time=%d, want online/1 (bind collision?)",
+			ok, v.Runtime.Status, v.Runtime.RestartTime)
 	}
 }
