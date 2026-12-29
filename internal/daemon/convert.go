@@ -79,6 +79,7 @@ func specToConfig(sp *v1.ProcessSpec) config.App {
 		cfg.ListenTimeout = config.DefaultListenTimeout
 	}
 	cfg.WaitReady = sp.GetWaitReady()
+	cfg.ShutdownWithMessage = sp.GetShutdownWithMessage()
 	cfg.CronRestart = sp.GetCronRestart()
 	cfg.Watch = sp.GetWatch()
 	cfg.Treekill = true // row 23: always tree-kill in v1

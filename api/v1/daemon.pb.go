@@ -392,8 +392,12 @@ type ProcessSpec struct {
 	HealthCheckIntervalMs int64  `protobuf:"varint,34,opt,name=health_check_interval_ms,json=healthCheckIntervalMs,proto3" json:"health_check_interval_ms,omitempty"` // 0 = default 30000
 	HealthCheckTimeoutMs  int64  `protobuf:"varint,35,opt,name=health_check_timeout_ms,json=healthCheckTimeoutMs,proto3" json:"health_check_timeout_ms,omitempty"`    // 0 = default 5000 (clamped to interval)
 	HealthCheckRetries    int32  `protobuf:"varint,36,opt,name=health_check_retries,json=healthCheckRetries,proto3" json:"health_check_retries,omitempty"`            // 0 = default 3 consecutive failures
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// PM2 shutdown_with_message: stop the app with the node-IPC string
+	// 'shutdown' (process.on('message')) instead of kill_signal. The message
+	// gets the whole kill_timeout; SIGKILL follows either way.
+	ShutdownWithMessage bool `protobuf:"varint,37,opt,name=shutdown_with_message,json=shutdownWithMessage,proto3" json:"shutdown_with_message,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ProcessSpec) Reset() {
@@ -676,6 +680,13 @@ func (x *ProcessSpec) GetHealthCheckRetries() int32 {
 		return x.HealthCheckRetries
 	}
 	return 0
+}
+
+func (x *ProcessSpec) GetShutdownWithMessage() bool {
+	if x != nil {
+		return x.ShutdownWithMessage
+	}
+	return false
 }
 
 type StartProcessRequest struct {
@@ -2404,8 +2415,7 @@ const file_daemon_proto_rawDesc = "" +
 	"\x03pid\x18\x03 \x01(\x05R\x03pid\x12\x1b\n" +
 	"\tkill_mode\x18\x04 \x01(\tR\bkillMode\x12%\n" +
 	"\x0ekernel_release\x18\x05 \x01(\tR\rkernelRelease\x12%\n" +
-	"\x0ecgroup_warning\x18\x06 \x01(\tR\rcgroupWarning\"\xe3\n" +
-	"\n" +
+	"\x0ecgroup_warning\x18\x06 \x01(\tR\rcgroupWarning\"\x97\v\n" +
 	"\vProcessSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06script\x18\x02 \x01(\tR\x06script\x12\x12\n" +
@@ -2447,7 +2457,8 @@ const file_daemon_proto_rawDesc = "" +
 	"\x10health_check_cmd\x18! \x01(\tR\x0ehealthCheckCmd\x127\n" +
 	"\x18health_check_interval_ms\x18\" \x01(\x03R\x15healthCheckIntervalMs\x125\n" +
 	"\x17health_check_timeout_ms\x18# \x01(\x03R\x14healthCheckTimeoutMs\x120\n" +
-	"\x14health_check_retries\x18$ \x01(\x05R\x12healthCheckRetries\x1a6\n" +
+	"\x14health_check_retries\x18$ \x01(\x05R\x12healthCheckRetries\x122\n" +
+	"\x15shutdown_with_message\x18% \x01(\bR\x13shutdownWithMessage\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"@\n" +

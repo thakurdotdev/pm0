@@ -270,6 +270,8 @@ func parseEcosystemApp(idx int, m map[string]any, dir string) (*EcosystemApp, er
 			app.ListenTimeout, err = jsDuration(v)
 		case "wait_ready":
 			app.WaitReady, err = jsBool(v)
+		case "shutdown_with_message":
+			app.ShutdownWithMessage, err = jsBool(v)
 		case "cron_restart":
 			app.CronRestart, err = jsString(v)
 		case "watch":
@@ -388,6 +390,7 @@ var supportedEcosystemKeys = []string{
 	"cwd", "autorestart", "max_restarts", "min_uptime", "restart_delay",
 	"exp_backoff_restart_delay", "stop_exit_codes", "max_memory_restart",
 	"kill_signal", "kill_timeout", "listen_timeout", "wait_ready",
+	"shutdown_with_message",
 	"cron_restart", "watch", "treekill", "time", "log_date_format",
 	"out_file", "error_file", "pid_file", "merge_logs", "env", "env_*",
 	"log_rotate_max_bytes", "log_rotate_retain",

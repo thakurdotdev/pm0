@@ -19,7 +19,7 @@ import (
 )
 
 // clusterFixture writes the node http server used by the cluster scenarios
-// (env-driven port; PM2 shutdown-message compatible).
+// (env-driven port; drains on the kill signal, the PM2 default).
 func clusterFixture(t *testing.T, dir string) string {
 	t.Helper()
 	p := filepath.Join(dir, "web.js")
@@ -28,7 +28,7 @@ if (process.env.FAIL_MARKER && require('fs').existsSync(process.env.FAIL_MARKER)
 const port = parseInt(process.env.TEST_PORT, 10);
 const server = http.createServer((q, s) => s.end('ok'));
 server.listen(port, '127.0.0.1', () => console.log('up'));
-process.on('message', (m) => { if (m === 'shutdown') { server.close(() => process.exit(0)); } });
+process.on('SIGINT', () => server.close(() => process.exit(0)));
 `
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 		t.Fatalf("write web.js: %v", err)

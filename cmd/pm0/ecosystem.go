@@ -181,6 +181,7 @@ func specFromEcosystemApp(ea *config.EcosystemApp, envSelect string, extraEnv ma
 		Namespace:                a.Namespace,
 		ListenTimeoutMs:          int32(a.ListenTimeout.Milliseconds()),
 		WaitReady:                a.WaitReady,
+		ShutdownWithMessage:      a.ShutdownWithMessage,
 		HealthCheckCmd:           a.HealthCheckCmd,
 		HealthCheckIntervalMs:    a.HealthCheckInterval.Milliseconds(),
 		HealthCheckTimeoutMs:     a.HealthCheckTimeout.Milliseconds(),

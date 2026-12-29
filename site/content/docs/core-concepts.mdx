@@ -41,17 +41,18 @@ connections.
   [Starting Your App](/docs/starting-apps#cluster-mode-with-each-style).
 </Callout>
 
-`reload` walks the workers **sequentially by design**: it kills worker 0,
-waits for the replacement to come healthy, then moves to worker 1. If a new
-worker fails to start, pm0 rolls back to the previous state instead of leaving
-you with a half-dead fleet. This is why `reload` does not support `--parallel`
+`reload` walks the workers **sequentially by design**: it starts a replacement
+for worker 0, waits until the replacement is listening, stops the old worker,
+then moves to worker 1. If a new worker fails to start, pm0 rolls back to the
+previous state instead of leaving you with a half-dead fleet. This is why `reload` does not support `--parallel`
 while `stop`, `restart`, and `delete` do.
 
 ## Process lifecycle and signals
 
 When you run `pm0 stop <app>` (or restart a worker), the kill path is:
 
-1. **SIGINT** — graceful shutdown signal to the process.
+1. **SIGINT** — graceful shutdown signal to the process. With
+   `shutdown_with_message` the `'shutdown'` IPC message is sent instead.
 2. **kill_timeout** — pm0 waits up to the configured `kill_timeout`
    (ecosystem field or `--kill-timeout`) for a clean exit.
 3. **SIGKILL** — only if the process ignores SIGINT past the timeout.

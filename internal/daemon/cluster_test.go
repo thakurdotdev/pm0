@@ -42,13 +42,11 @@ const server = http.createServer((q, s) => s.end('served by ' + process.pid));
 server.listen(port, '127.0.0.1', () => {
   console.log('up on ' + port);
 });
-// PM2 cluster-reload contract: the old worker closes its listener and
-// drains on the 'shutdown' IPC message (daemon->worker handoff).
-process.on('message', (m) => {
-  if (m === 'shutdown') {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
-  }
+// PM2 reload contract: the old worker closes its listener and drains on
+// the kill signal.
+process.on('SIGINT', () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
 });
 `
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
