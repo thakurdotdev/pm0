@@ -178,6 +178,10 @@ message ProcessSpec {
   int64 health_check_interval_ms = 34; // 0 = default 30000
   int64 health_check_timeout_ms = 35;  // 0 = default 5000 (clamped to interval)
   int32 health_check_retries = 36;     // 0 = default 3 consecutive failures
+  // PM2 shutdown_with_message: stop the app with the node-IPC string
+  // 'shutdown' (process.on('message')) instead of kill_signal. The message
+  // gets the whole kill_timeout; SIGKILL follows either way.
+  bool shutdown_with_message = 37;
 }
 
 message StartProcessRequest {

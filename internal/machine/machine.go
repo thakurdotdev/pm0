@@ -168,13 +168,6 @@ type App struct {
 	// ExecMode cluster launches. Empty for fork apps and bare unit tests.
 	preloadPath string
 
-	// ipcHandoff gates the reload 'shutdown' node-IPC handoff to cluster
-	// workers: only those can read NODE_CHANNEL_FD and act on it. For
-	// everything else (fork node, Bun, Python, Go, shell) the frame is
-	// never read, so waiting on it wasted a full kill_timeout per reload.
-	// See stopGraceful.
-	ipcHandoff bool
-
 	mu            sync.Mutex // guards everything below (snapshot readers)
 	status        Status
 	handle        *proc.Handle
@@ -278,7 +271,6 @@ func buildApp(cfg config.App, l *proc.Launcher, opts Options) (*App, error) {
 		status:      StatusStopped,
 		restarts:    opts.InitialRestarts,
 		preloadPath: opts.ClusterPreloadPath,
-		ipcHandoff:  cfg.ExecMode == "cluster",
 	}
 	return a, nil
 }
@@ -288,15 +280,9 @@ func buildApp(cfg config.App, l *proc.Launcher, opts Options) (*App, error) {
 type msg interface{ handle(a *App) }
 
 type startMsg struct{ reply chan error }
-type stopMsg struct {
-	reply       chan error
-	gracefulIPC bool // reload stop: 'shutdown' node-IPC message first
-}
+type stopMsg struct{ reply chan error }
 type restartMsg struct{ reply chan error }
-type deleteMsg struct {
-	reply       chan error
-	gracefulIPC bool // reload delete: 'shutdown' node-IPC message first
-}
+type deleteMsg struct{ reply chan error }
 type signalMsg struct {
 	sig   syscall.Signal
 	reply chan error
@@ -347,14 +333,14 @@ func (a *App) loop() {
 			case startMsg:
 				m.reply <- a.onStart()
 			case stopMsg:
-				m.reply <- a.onStop(m.gracefulIPC)
+				m.reply <- a.onStop()
 			case restartMsg:
 				m.reply <- a.onRestart()
 			case deleteMsg:
 				// Close done BEFORE replying: once Delete returns, Done()
 				// is already closed, so a caller checking Done() right
 				// after can never mistake the retired actor for a live one.
-				err := a.onDelete(m.gracefulIPC)
+				err := a.onDelete()
 				close(a.done)
 				m.reply <- err // buffered(1): never blocks
 				return
@@ -407,13 +393,10 @@ func (a *App) onStart() error {
 
 // onStop stops a running app; no-op success when already stopped (pm2
 // stop on a stopped app is success). The kill path runs here, bounded by
-// kill_timeout + grace (I5). gracefulIPC (cluster reload stop): the
-// 'shutdown' node-IPC message is delivered first and the cluster worker
-// gets the shared budget to exit on its own before the signal kill
-// (PM2 God/Reload.js softCleanDeleteProcess).
-func (a *App) onStop(gracefulIPC bool) error {
+// kill_timeout + grace (I5).
+func (a *App) onStop() error {
 	a.clearPark(a.parkSnapshot())
-	return a.stopGraceful(gracefulIPC)
+	return a.stopTree()
 }
 
 // onRestart is pm2 restart semantics: stop if running, then (re)launch —
@@ -441,9 +424,9 @@ func (a *App) resetStateLocked() {
 
 // onDelete stops the app and terminates the actor. The supervisor removes
 // the registry entry (and frees the pm_id) after the reply.
-func (a *App) onDelete(gracefulIPC bool) error {
+func (a *App) onDelete() error {
 	a.clearPark(a.parkSnapshot())
-	if err := a.stopGraceful(gracefulIPC); err != nil {
+	if err := a.stopTree(); err != nil {
 		// Even on a failed kill path the app is being removed: report the
 		// error but still tear the actor down.
 		a.mu.Lock()
@@ -466,44 +449,25 @@ func (a *App) killTimeout() time.Duration {
 	return 1600 * time.Millisecond
 }
 
-// stopGraceful is the reload stop/delete kill path under ONE kill_timeout
-// budget shared by the node-IPC 'shutdown' handoff and the signal kill.
+// shutdownHandoff is the graceful phase of an app that set
+// shutdown_with_message (PM2 God.killProcess): the node-IPC string
+// 'shutdown' replaces kill_signal, and the app has until deadline to exit
+// on its own. A child without a live channel (an adopted tree: the channel
+// died with the previous daemon image) skips the wait and gets the signal
+// with the whole budget instead, so it is never killed without notice.
 //
-// The handoff only runs for cluster workers (a.ipcHandoff): those are the
-// only children that can read the frame. Previously every app waited the
-// full kill_timeout for the handoff AND the full kill_timeout again for
-// the signal — 2x the budget, and a straight waste of 1600ms per instance
-// for any app that never reads NODE_CHANNEL_FD (fork node, Bun, Python,
-// Go, shell scripts). A worker that exits on 'shutdown' still returns as
-// soon as h.Done fires; one that does not falls through to the signal
-// path with whatever budget remains.
-func (a *App) stopGraceful(gracefulIPC bool) error {
-	deadline := time.Now().Add(a.killTimeout())
-	if gracefulIPC && a.ipcHandoff {
-		a.shutdownHandoff(deadline)
-	}
-	return a.stopTreeUntil(deadline)
-}
-
-// shutdownHandoff delivers the node-IPC 'shutdown' message and waits for a
-// self-exit until deadline (cluster reload handoff). Runs inside the actor:
-// blocking here is bounded by the shared budget and mirrors how stopTree
-// blocks. The child exit event stays queued — stopTreeUntil's cleanup makes
-// the loop's exitCh case a no-op afterwards.
-func (a *App) shutdownHandoff(deadline time.Time) {
-	a.mu.Lock()
-	h := a.handle
-	a.mu.Unlock()
-	if h == nil {
-		return
-	}
+// Runs inside the actor: blocking here is bounded by the kill_timeout
+// budget, exactly like the signal wait in proc.StopWithin. The child exit
+// event stays queued — stopTree's cleanup makes the loop's exitCh case a
+// no-op afterwards.
+func (a *App) shutdownHandoff(h *proc.Handle, deadline time.Time) {
 	if err := h.SendShutdown(); err != nil {
-		return // no live channel: the kill path takes it from here
+		return
 	}
 	if wait := time.Until(deadline); wait > 0 {
 		select {
 		case <-h.Done(): // app handled 'shutdown' and exited
-		case <-a.after(wait): // budget elapsed: fall through to the signal kill
+		case <-a.after(wait): // budget spent: the force path takes over
 		}
 	}
 }
@@ -518,16 +482,14 @@ func (a *App) onSignal(sig syscall.Signal) error {
 	return h.Signal(sig)
 }
 
-// stopTree runs the kill path on a live tree with the full kill_timeout
-// graceful window (the plain stop/restart path).
-func (a *App) stopTree() error {
-	return a.stopTreeUntil(time.Now().Add(a.killTimeout()))
-}
-
-// stopTreeUntil runs the kill path on a live tree with the graceful window
-// ending at deadline. status → stopping first so concurrent snapshots
+// stopTree runs the kill path on a live tree: one kill_timeout budget for
+// the graceful phase, then the force path. The graceful phase is
+// kill_signal, or the 'shutdown' message for an app that asked for it
+// (shutdown_with_message) — never both at full length: a delivered message
+// owns the budget, and proc.StopWithin goes straight to the force path once
+// the deadline has passed. status → stopping first so concurrent snapshots
 // observe the pinned vocabulary mid-flight.
-func (a *App) stopTreeUntil(deadline time.Time) error {
+func (a *App) stopTree() error {
 	a.mu.Lock()
 	h := a.handle
 	if h != nil {
@@ -544,6 +506,10 @@ func (a *App) stopTreeUntil(deadline time.Time) error {
 		return nil
 	}
 
+	deadline := time.Now().Add(a.killTimeout())
+	if a.cfg.ShutdownWithMessage {
+		a.shutdownHandoff(h, deadline)
+	}
 	err := h.StopWithin(deadline)
 	a.mu.Lock()
 	if err != nil {
@@ -1021,28 +987,6 @@ func (a *App) Restart() error {
 func (a *App) Delete() error {
 	reply := make(chan error, 1)
 	if !a.post(deleteMsg{reply: reply}) {
-		return ErrRetired
-	}
-	return <-reply
-}
-
-// StopGraceful is Stop with the cluster-reload handoff: the node-IPC
-// 'shutdown' message goes first, then the kill path.
-func (a *App) StopGraceful() error {
-	reply := make(chan error, 1)
-	if !a.post(stopMsg{reply: reply, gracefulIPC: true}) {
-		return ErrRetired
-	}
-	return <-reply
-}
-
-// DeleteGraceful is Delete with the reload handoff (see StopGraceful): the
-// handoff and the signal kill share ONE kill_timeout budget, and the IPC
-// 'shutdown' frame is only sent for cluster workers. The App is unusable
-// after.
-func (a *App) DeleteGraceful() error {
-	reply := make(chan error, 1)
-	if !a.post(deleteMsg{reply: reply, gracefulIPC: true}) {
 		return ErrRetired
 	}
 	return <-reply

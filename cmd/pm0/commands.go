@@ -82,7 +82,8 @@ func cmdStart(args []string) {
 	watch := fs.Bool("watch", false, "restart the app on file changes under its cwd (rows 21/22; ignores node_modules/.git/*.swp/*.tmp)")
 	cronRestart := fs.String("cron-restart", "", "cron expression to restart the app (e.g. '*/2 * * * *')")
 	waitReady := fs.Bool("wait-ready", false, "hold status launching until the child sends the node-IPC 'ready' message (row 19)")
-	listenTimeout := fs.Int64("listen-timeout", 0, "wait_ready deadline in ms before forcing online (default 3000, row 18)")
+	listenTimeout := fs.Int64("listen-timeout", 0, "ms a reload waits for the replacement to listen, and the wait_ready deadline before forcing online (default 3000, row 18)")
+	shutdownWithMessage := fs.Bool("shutdown-with-message", false, "stop the app with the node-IPC 'shutdown' message instead of the kill signal (pm2 shutdown_with_message)")
 	healthCmd := fs.String("health-check-cmd", "", "probe command (sh -c) run while online; consecutive failures restart the app (pm0 extension)")
 	healthInterval := fs.Int64("health-check-interval", 0, "probe interval in ms (default 30000)")
 	healthTimeout := fs.Int64("health-check-timeout", 0, "per-probe timeout in ms (default 5000, clamped to interval)")
@@ -197,6 +198,7 @@ func cmdStart(args []string) {
 		CronRestart:              *cronRestart,
 		WaitReady:                *waitReady,
 		ListenTimeoutMs:          int32(*listenTimeout),
+		ShutdownWithMessage:      *shutdownWithMessage,
 		HealthCheckCmd:           *healthCmd,
 		HealthCheckIntervalMs:    *healthInterval,
 		HealthCheckTimeoutMs:     *healthTimeout,

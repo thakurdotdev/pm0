@@ -192,6 +192,7 @@ type appRecord struct {
 	KillTimeoutMs     int64    `json:"kill_timeout"`
 	ListenTimeoutMs   int64    `json:"listen_timeout"`
 	WaitReady         bool     `json:"wait_ready"`
+	ShutdownWithMsg   bool     `json:"shutdown_with_message,omitempty"`
 	CronRestart       string   `json:"cron_restart"`
 	Watch             bool     `json:"watch"`
 	// Health check (divergence 7, M5 — pm0 extension). Cmd "" = off;
@@ -333,6 +334,7 @@ func appToRecord(e Entry) appRecord {
 		KillTimeoutMs:      a.KillTimeout.Milliseconds(),
 		ListenTimeoutMs:    a.ListenTimeout.Milliseconds(),
 		WaitReady:          a.WaitReady,
+		ShutdownWithMsg:    a.ShutdownWithMessage,
 		CronRestart:        a.CronRestart,
 		Watch:              a.Watch,
 		HealthCheckCmd:     a.HealthCheckCmd,
@@ -380,6 +382,7 @@ func recordToApp(r appRecord) Entry {
 		KillTimeout:            ms(r.KillTimeoutMs),
 		ListenTimeout:          ms(r.ListenTimeoutMs),
 		WaitReady:              r.WaitReady,
+		ShutdownWithMessage:    r.ShutdownWithMsg,
 		CronRestart:            r.CronRestart,
 		Watch:                  r.Watch,
 		HealthCheckCmd:         r.HealthCheckCmd,

@@ -388,21 +388,22 @@ func (s *Supervisor) resolveLocked(identifier string) (*machine.App, error) {
 // cluster reload ---------------------------------------------------------
 
 // ReloadIDs rolls the given apps one pm_id at a time (PM2 reload, God/
-// Reload.js softReload): per app, park the old incarnation, start a
-// replacement AT THE SAME pm_id, wait for it to stabilize, then retire the
-// old within ONE kill_timeout budget (the 'shutdown' node-IPC handoff for
-// cluster workers, the signal kill otherwise — never both at full length).
-// With cluster mode the old and new instances serve concurrently through
-// the shared reuseport pool, so the roll drops no connections. A
-// replacement that dies or fails to stabilize within listen_timeout is
-// removed and the old incarnation is RESTORED (PM2 unparkOldWorker) — a
+// Reload.js): per app, park the old incarnation, start a replacement AT THE
+// SAME pm_id, wait until it is stable AND listening (see reloadGate), then
+// retire the old through the normal kill path — kill_signal, or the
+// 'shutdown' message for a shutdown_with_message app, within one
+// kill_timeout. With cluster mode the old and new instances serve
+// concurrently through the shared reuseport pool, so the roll drops no
+// connections. A replacement that dies, or is not up within listen_timeout,
+// is removed and the old incarnation is RESTORED (PM2 unparkOldWorker) — a
 // failed reload never leaves the app down. Errors are per-instance: the
 // roll continues with the remaining ids and the first error is returned.
 //
 // The roll is deliberately sequential (one instance at a time): overlapping
 // withdrawals is how a roll turns into an outage when the replacement is
-// bad. Per-instance cost is bounded by min_uptime (gate) + kill_timeout
-// (retire), both of which are logged per phase (see reloadTrace).
+// bad. Per-instance cost is the gate (min_uptime, or the app's time to
+// listen when that is longer) plus the retire (at most kill_timeout), both
+// logged per phase (see reloadTrace).
 func (s *Supervisor) ReloadIDs(ids []int) ([]int, error) {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
@@ -463,7 +464,8 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 	// would crash-loop on EADDRINUSE until listen_timeout and the reload
 	// would always roll back. Those apps get PM2's fork-mode reload
 	// semantics instead: an in-place restart at the same pm_id.
-	if held := proc.UnshareableListeners(old.TreePids()); len(held) > 0 {
+	oldListeners := proc.TreeListeners(old.TreePids())
+	if held := proc.Unshareable(oldListeners); len(held) > 0 {
 		inPlace = true
 		fmt.Printf("pm0 daemon: reload pm_id %d: %s held without SO_REUSEPORT, restarting in place\n",
 			id, listenerList(held))
@@ -504,11 +506,8 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 		return errors.Join(fmt.Errorf("start replacement: %w", startErr), s.rollbackReload(id, old, replacement))
 	}
 
-	// Stability gate. PM2 waits for the cluster 'listening' event up to
-	// listen_timeout; pm0 cannot observe a node bind, so the gate is
-	// min_uptime stability — for reuseport instances the semantics match
-	// (the replacement joins the shared pool as soon as it binds, and the
-	// old instance keeps serving through the whole window either way).
+	// Gate: the replacement must be stable and serving before the old
+	// incarnation is withdrawn (see reloadGate).
 	minUptime := cfg.MinUptime
 	if minUptime <= 0 {
 		minUptime = config.DefaultMinUptime
@@ -518,6 +517,7 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 		deadline = config.DefaultListenTimeout
 	}
 	start := time.Now()
+	var nextScan time.Time
 	for {
 		time.Sleep(50 * time.Millisecond)
 		s.mu.Lock()
@@ -528,22 +528,98 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 			// mutation and retire the parked worker instead of resurrecting it.
 			return errors.Join(fmt.Errorf("replacement changed mid-roll"), s.retireParked(id, old))
 		}
+		timedOut := time.Since(start) > deadline
 		snap := app.Snapshot()
 		switch snap.Status {
 		case machine.StatusOnline:
-			if time.Since(time.UnixMilli(snap.PmUptimeMs)) >= minUptime {
+			if time.Since(time.UnixMilli(snap.PmUptimeMs)) < minUptime {
+				break
+			}
+			if !timedOut && time.Now().Before(nextScan) {
+				continue
+			}
+			// A listener scan reads the host's whole TCP table, which costs
+			// tens of milliseconds on a host with tens of thousands of
+			// connections. Pace the scans so that waiting on a slow boot
+			// takes about a tenth of a core at most.
+			var replListeners []proc.ListenSocket
+			if len(oldListeners) > 0 {
+				scanStart := time.Now()
+				replListeners = proc.TreeListeners(app.TreePids())
+				nextScan = time.Now().Add(9 * time.Since(scanStart))
+			}
+			ready, missing := reloadGate(oldListeners, replListeners, timedOut)
+			if ready {
+				if len(missing) > 0 {
+					fmt.Printf("pm0 daemon: reload pm_id %d: replacement never bound %s within listen_timeout (%s); retiring the old incarnation anyway\n",
+						id, strings.Join(missing, ", "), deadline)
+				}
 				retireStart = time.Now()
 				return s.retireParked(id, old)
+			}
+			if timedOut {
+				return errors.Join(
+					fmt.Errorf("replacement not listening on %s within listen_timeout (%s); raise listen_timeout if the app needs longer to boot",
+						strings.Join(missing, ", "), deadline),
+					s.rollbackReload(id, old, replacement))
 			}
 		case machine.StatusErrored, machine.StatusStopped:
 			// The replacement died and its policy parked it: restore the
 			// old (which never stopped serving).
 			return errors.Join(fmt.Errorf("replacement exited (%s)", snap.Status), s.rollbackReload(id, old, replacement))
 		}
-		if time.Since(start) > deadline {
+		if timedOut {
 			return errors.Join(fmt.Errorf("replacement not stable within listen_timeout"), s.rollbackReload(id, old, replacement))
 		}
 	}
+}
+
+// reloadGate decides whether a replacement that has been online for
+// min_uptime may take over from the incarnation it replaces. The machine
+// marks an app online at spawn, long before it binds, so stability alone
+// retired the old instance while the new one was still booting: an app
+// slower than min_uptime left its port with fewer listeners, or none, until
+// it came up. PM2 waits for the cluster 'listening' event; pm0 reads the
+// same fact from the kernel. old and repl are the TCP listeners held by
+// each tree:
+//
+//   - an old incarnation that listened on nothing (a worker, not a server)
+//     has nothing to hand over: stability is the whole gate;
+//   - otherwise the replacement is ready once it listens on every address
+//     the old one held;
+//   - addresses can legitimately differ between incarnations (port 0, a
+//     port taken from an env that changed), so a replacement holding at
+//     least as many listeners as the old one is ready too.
+//
+// At the deadline (timedOut) a replacement that serves SOMETHING takes over
+// anyway and the caller logs what it never bound: the old tree may hold a
+// listener the new one opens only on demand, and such an app must stay
+// reloadable. A replacement that listens on nothing is not ready, ever.
+//
+// missing lists the old addresses the replacement does not hold.
+func reloadGate(old, repl []proc.ListenSocket, timedOut bool) (ready bool, missing []string) {
+	if len(old) == 0 {
+		return true, nil
+	}
+	held := make(map[string]bool, len(repl))
+	for _, l := range repl {
+		held[l.String()] = true
+	}
+	want := make(map[string]bool, len(old))
+	for _, l := range old {
+		addr := l.String()
+		if want[addr] {
+			continue
+		}
+		want[addr] = true
+		if !held[addr] {
+			missing = append(missing, addr)
+		}
+	}
+	if len(missing) == 0 || len(held) >= len(want) {
+		return true, nil
+	}
+	return timedOut && len(held) > 0, missing
 }
 
 func listenerList(ls []proc.ListenSocket) string {
@@ -555,28 +631,28 @@ func listenerList(ls []proc.ListenSocket) string {
 }
 
 // reloadTrace writes one per-instance reload timing line to the daemon log:
-// gate = replacement spawn + stability wait, retire = the single shared
+// gate = replacement spawn until it was allowed to take over, retire = the
 // kill_timeout budget spent stopping the old incarnation. Completed rolls
 // always log; aborted rolls are opt-in (PM0_RELOAD_TRACE=1 on the daemon)
 // because their error is already surfaced to the caller.
 func reloadTrace(id int, phase string, base time.Time, err error, retireStart ...time.Time) {
-	elapsed := time.Since(base).Round(time.Millisecond)
 	if len(retireStart) == 0 {
 		if os.Getenv("PM0_RELOAD_TRACE") != "1" {
 			return
 		}
-		fmt.Printf("pm0 daemon: reload pm_id %d %s after %s: %v\n", id, phase, elapsed, err)
+		fmt.Printf("pm0 daemon: reload pm_id %d %s after %s: %v\n",
+			id, phase, time.Since(base).Round(time.Millisecond), err)
 		return
 	}
 	fmt.Printf("pm0 daemon: reload pm_id %d %s: gate=%s retire=%s err=%v\n",
-		id, phase, elapsed, time.Since(retireStart[0]).Round(time.Millisecond), err)
+		id, phase, retireStart[0].Sub(base).Round(time.Millisecond),
+		time.Since(retireStart[0]).Round(time.Millisecond), err)
 }
 
-// retireParked stops the parked old incarnation with the (cluster-only)
-// shutdown-IPC handoff under one shared kill_timeout budget, then removes
-// its registry slot.
+// retireParked stops the parked old incarnation through the normal kill
+// path (one kill_timeout budget), then removes its registry slot.
 func (s *Supervisor) retireParked(id int, old *machine.App) error {
-	err := old.DeleteGraceful() // 'shutdown' message, then the kill path
+	err := old.Delete()
 	s.mu.Lock()
 	delete(s.apps, parkKey(id))
 	delete(s.serials, parkKey(id))

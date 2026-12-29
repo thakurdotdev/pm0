@@ -117,8 +117,8 @@ func (c *ipcChannel) close() {
 
 // sendMsg writes one newline-delimited JSON frame to the child — the
 // daemon->worker direction of the node IPC channel (PM2 sends the string
-// 'shutdown' to the old worker during cluster reload, God/Reload.js
-// softCleanDeleteProcess). The parent end is pollable (nonblocking, see
+// 'shutdown' to an app that set shutdown_with_message, God.killProcess).
+// The parent end is pollable (nonblocking, see
 // newIPCChannel), so Write parks in the netpoller when the socket buffer
 // is momentarily full; node drains its side continuously.
 func (c *ipcChannel) sendMsg(frame string) error {

@@ -40,6 +40,13 @@
 //	                         127.0.0.1:4000); a bind failure exits 1 like
 //	                         a node/bun server crashing on EADDRINUSE
 //	--reuseport              set SO_REUSEPORT on the --listen socket
+//	--listen-after <ms>      bind the --listen socket only after the delay
+//	                         (an app that takes that long to boot)
+//
+// Shutdown flags (shutdown_with_message):
+//
+//	--shutdown-msg-exit <n>  exit with code n when the node-IPC frame
+//	                         "shutdown" arrives on fd 3 (0: never read it)
 //
 // Plumbing flags (identity reporting, shared by the scenarios above):
 //
@@ -86,6 +93,8 @@ func main() {
 		allocMB          int
 		listenAddr       string
 		reusePort        bool
+		listenAfterMs    int
+		shutdownMsgExit  int
 	)
 	flag.IntVar(&exitAfterMs, "exit-after", 0, "exit after N ms (0: sleep forever)")
 	flag.IntVar(&exitCode, "exit-code", 0, "exit code for delayed exit")
@@ -104,9 +113,11 @@ func main() {
 	flag.IntVar(&allocMB, "alloc-mb", 0, "allocate and touch N MiB, then keep living")
 	flag.StringVar(&listenAddr, "listen", "", "bind+listen TCP on this address at startup")
 	flag.BoolVar(&reusePort, "reuseport", false, "set SO_REUSEPORT on the --listen socket")
+	flag.IntVar(&listenAfterMs, "listen-after", 0, "delay in ms before binding the --listen socket")
+	flag.IntVar(&shutdownMsgExit, "shutdown-msg-exit", 0, "exit with this code on the node-IPC 'shutdown' frame")
 	flag.Parse()
 
-	if listenAddr != "" {
+	listen := func() {
 		lc := net.ListenConfig{}
 		if reusePort {
 			lc.Control = func(_, _ string, c syscall.RawConn) error {
@@ -119,12 +130,37 @@ func main() {
 				return serr
 			}
 		}
-		ln, err := lc.Listen(context.Background(), "tcp", listenAddr)
-		if err != nil {
+		// The listener lives for the whole process: never closed, never
+		// accepted from (connections complete in the kernel backlog).
+		if _, err := lc.Listen(context.Background(), "tcp", listenAddr); err != nil {
 			fmt.Fprintln(os.Stderr, "listen:", err)
 			os.Exit(1)
 		}
-		defer ln.Close()
+	}
+	switch {
+	case listenAddr == "":
+	case listenAfterMs > 0:
+		// Slow boot: the process is up (and reports its identity) long
+		// before it serves.
+		go func() {
+			time.Sleep(time.Duration(listenAfterMs) * time.Millisecond)
+			listen()
+		}()
+	default:
+		listen()
+	}
+
+	if shutdownMsgExit != 0 {
+		// The daemon->child direction of the node-IPC channel: newline
+		// delimited JSON on fd 3. Only the string "shutdown" matters.
+		go func() {
+			sc := bufio.NewScanner(os.NewFile(3, "ipc"))
+			for sc.Scan() {
+				if sc.Text() == `"shutdown"` {
+					os.Exit(shutdownMsgExit)
+				}
+			}
+		}()
 	}
 
 	if doSetsid {
