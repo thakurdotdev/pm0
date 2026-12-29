@@ -138,26 +138,24 @@ func TestReloadGate(t *testing.T) {
 	cases := []struct {
 		name      string
 		old, repl []proc.ListenSocket
-		timedOut  bool
-		ready     bool
-		missing   string
+
+		missing string
 	}{
-		{name: "old never listened", repl: nil, ready: true},
-		{name: "not bound yet", old: sock(web), ready: false, missing: web},
-		{name: "bound", old: sock(web), repl: sock(web), ready: true},
-		{name: "one of two bound", old: sock(web, admin), repl: sock(web), ready: false, missing: admin},
-		{name: "both bound", old: sock(web, admin), repl: sock(admin, web), ready: true},
-		{name: "extra listener", old: sock(web), repl: sock(web, admin), ready: true},
-		{name: "port moved", old: sock("127.0.0.1:41000"), repl: sock("127.0.0.1:42000"), ready: true},
-		{name: "old holds duplicates", old: sock(web, web), repl: sock(web), ready: true},
-		{name: "deadline, partly bound", old: sock(web, admin), repl: sock(web), timedOut: true, ready: true, missing: admin},
-		{name: "deadline, nothing bound", old: sock(web), timedOut: true, ready: false, missing: web},
+		{name: "old never listened", repl: nil},
+		{name: "not bound yet", old: sock(web), missing: web},
+		{name: "bound", old: sock(web), repl: sock(web)},
+		{name: "one of two bound", old: sock(web, admin), repl: sock(web), missing: admin},
+		{name: "both bound", old: sock(web, admin), repl: sock(admin, web)},
+		{name: "extra listener", old: sock(web), repl: sock(web, admin)},
+		{name: "only admin bound", old: sock(web), repl: sock(admin), missing: web},
+		{name: "extra ports cannot replace web", old: sock(web), repl: sock(admin, "127.0.0.1:42000"), missing: web},
+		{name: "old holds duplicates", old: sock(web, web), repl: sock(web)},
+		{name: "both missing", old: sock(web, admin), missing: web + "," + admin},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ready, missing := reloadGate(tc.old, tc.repl, tc.timedOut)
-			if ready != tc.ready || strings.Join(missing, ",") != tc.missing {
-				t.Fatalf("reloadGate = %v, %v; want %v, [%s]", ready, missing, tc.ready, tc.missing)
+			if got := strings.Join(missingListeners(tc.old, tc.repl), ","); got != tc.missing {
+				t.Fatalf("missingListeners = %q, want %q", got, tc.missing)
 			}
 		})
 	}

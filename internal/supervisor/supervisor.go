@@ -389,7 +389,7 @@ func (s *Supervisor) resolveLocked(identifier string) (*machine.App, error) {
 
 // ReloadIDs rolls the given apps one pm_id at a time (PM2 reload, God/
 // Reload.js): per app, park the old incarnation, start a replacement AT THE
-// SAME pm_id, wait until it is stable AND listening (see reloadGate), then
+// SAME pm_id, wait until it is stable AND listening (see missingListeners), then
 // retire the old through the normal kill path — kill_signal, or the
 // 'shutdown' message for a shutdown_with_message app, within one
 // kill_timeout. With cluster mode the old and new instances serve
@@ -507,7 +507,7 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 	}
 
 	// Gate: the replacement must be stable and serving before the old
-	// incarnation is withdrawn (see reloadGate).
+	// incarnation is withdrawn (see missingListeners).
 	minUptime := cfg.MinUptime
 	if minUptime <= 0 {
 		minUptime = config.DefaultMinUptime
@@ -548,12 +548,8 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 				replListeners = proc.TreeListeners(app.TreePids())
 				nextScan = time.Now().Add(9 * time.Since(scanStart))
 			}
-			ready, missing := reloadGate(oldListeners, replListeners, timedOut)
-			if ready {
-				if len(missing) > 0 {
-					fmt.Printf("pm0 daemon: reload pm_id %d: replacement never bound %s within listen_timeout (%s); retiring the old incarnation anyway\n",
-						id, strings.Join(missing, ", "), deadline)
-				}
+			missing := missingListeners(oldListeners, replListeners)
+			if len(missing) == 0 {
 				retireStart = time.Now()
 				return s.retireParked(id, old)
 			}
@@ -574,33 +570,10 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 	}
 }
 
-// reloadGate decides whether a replacement that has been online for
-// min_uptime may take over from the incarnation it replaces. The machine
-// marks an app online at spawn, long before it binds, so stability alone
-// retired the old instance while the new one was still booting: an app
-// slower than min_uptime left its port with fewer listeners, or none, until
-// it came up. PM2 waits for the cluster 'listening' event; pm0 reads the
-// same fact from the kernel. old and repl are the TCP listeners held by
-// each tree:
-//
-//   - an old incarnation that listened on nothing (a worker, not a server)
-//     has nothing to hand over: stability is the whole gate;
-//   - otherwise the replacement is ready once it listens on every address
-//     the old one held;
-//   - addresses can legitimately differ between incarnations (port 0, a
-//     port taken from an env that changed), so a replacement holding at
-//     least as many listeners as the old one is ready too.
-//
-// At the deadline (timedOut) a replacement that serves SOMETHING takes over
-// anyway and the caller logs what it never bound: the old tree may hold a
-// listener the new one opens only on demand, and such an app must stay
-// reloadable. A replacement that listens on nothing is not ready, ever.
-//
-// missing lists the old addresses the replacement does not hold.
-func reloadGate(old, repl []proc.ListenSocket, timedOut bool) (ready bool, missing []string) {
-	if len(old) == 0 {
-		return true, nil
-	}
+// missingListeners lists the old TCP addresses still missing from the
+// replacement. Extra listeners cannot substitute for a missing service.
+func missingListeners(old, repl []proc.ListenSocket) []string {
+	var missing []string
 	held := make(map[string]bool, len(repl))
 	for _, l := range repl {
 		held[l.String()] = true
@@ -616,10 +589,7 @@ func reloadGate(old, repl []proc.ListenSocket, timedOut bool) (ready bool, missi
 			missing = append(missing, addr)
 		}
 	}
-	if len(missing) == 0 || len(held) >= len(want) {
-		return true, nil
-	}
-	return timedOut && len(held) > 0, missing
+	return missing
 }
 
 func listenerList(ls []proc.ListenSocket) string {

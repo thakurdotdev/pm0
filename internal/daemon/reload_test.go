@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -178,5 +179,48 @@ func TestDaemonClusterReloadShutdownWithMessage(t *testing.T) {
 	app := drainApp(t, `process.on('message', (m) => { if (m === 'shutdown') drain(); });`)
 	if drained, n := reloadAndCountDrained(t, app, true); drained != n {
 		t.Fatalf("%d of %d old workers drained on the 'shutdown' message during reload", drained, n)
+	}
+}
+
+// A healthy admin endpoint must not let a replacement take over when
+// the public endpoint never comes up, even at the deadline.
+func TestDaemonClusterReloadRollsBackPartialBind(t *testing.T) {
+	_, c := startServer(t)
+	app := nodeApp(t, "partial.js", `const http = require('http');
+const fs = require('fs');
+function serve(port) {
+  http.createServer((q, s) => s.end('served by ' + process.pid))
+    .listen(Number(port), '127.0.0.1');
+}
+serve(process.env.ADMIN);
+if (!fs.existsSync('skip-web')) serve(process.env.WEB);
+`)
+	dir := t.TempDir()
+	web, admin := freePort(t), freePort(t)
+	for admin == web {
+		admin = freePort(t)
+	}
+	if _, err := c.Start([]*v1.ProcessSpec{{
+		Name: "partial", Script: app, Cwd: dir, ExecMode: "cluster", Instances: 1,
+		MinUptimeMs: 100, ListenTimeoutMs: 1000,
+		Env: map[string]string{"WEB": web, "ADMIN": admin},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	waitServing(t, web, 10*time.Second)
+	waitServing(t, admin, 10*time.Second)
+	before := familyPids(t, c, "partial")
+	if len(before) != 1 {
+		t.Fatalf("expected one worker, got %v", before)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "skip-web"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Reload(&v1.Selector{Names: []string{"partial"}})
+	if err == nil || !strings.Contains(err.Error(), "not listening on 127.0.0.1:"+web) {
+		t.Fatalf("expected rollback naming the missing web address, got %v", err)
+	}
+	if ok, _, body := probe(web); !ok || body != fmt.Sprintf("served by %d", before[0]) {
+		t.Fatalf("original worker no longer serving web: %q", body)
 	}
 }

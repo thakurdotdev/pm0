@@ -29,6 +29,10 @@ pm0 reload <name> [flags]
 Because the old worker holds the shared SO_REUSEPORT socket until its
 replacement does, new connections never hit a closed port.
 
+Every previous TCP address must be present, even if the replacement opens
+other ports. If your app chooses a new port on each launch (for example,
+with `listen(0)`), use `pm0 restart` to change ports.
+
 If your app needs more than three seconds to boot, raise `listen_timeout`,
 or the reload rolls back every time.
 
