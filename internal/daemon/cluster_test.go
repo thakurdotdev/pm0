@@ -10,6 +10,7 @@
 package daemon
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -430,11 +431,22 @@ s.listen(`+args+`);`)
 // worker binds without SO_REUSEPORT and crash-loops on EADDRINUSE against
 // its siblings instead of rejoining the pool.
 func TestDaemonClusterAdoptedWorkerRejoinsPool(t *testing.T) {
-	_, c := startServer(t)
+	srv, c := startServer(t)
 	app := clusterApp(t, t.TempDir())
 	port := freePort(t)
-	startCluster(t, c, app, "adopted", port, 2)
-	assertShared(t, c, "adopted", port, 2)
+	// Adoption scans /proc by app name and ID across all PM0 homes.
+	name := "adopted-" + rand.Text()
+	startCluster(t, c, app, name, port, 2)
+	assertShared(t, c, name, port, 2)
+	original := make(map[int]int)
+	for _, v := range srv.sup.List() {
+		if v.Config.Name == name && v.Runtime.Pid > 0 {
+			original[v.ID] = v.Runtime.Pid
+		}
+	}
+	if len(original) != 2 {
+		t.Fatalf("expected two running workers, got %v", original)
+	}
 	if _, err := c.Save(); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -445,11 +457,6 @@ func TestDaemonClusterAdoptedWorkerRejoinsPool(t *testing.T) {
 		t.Fatalf("relauncher: %v", err)
 	}
 	srv2 := New(l, "test", "testing", false)
-	t.Cleanup(func() {
-		for _, v := range srv2.sup.List() {
-			_ = srv2.sup.Stop(fmt.Sprint(v.ID))
-		}
-	})
 	if started, errored := srv2.adoptOrStartFromDump(); started != 2 || errored != 0 {
 		t.Fatalf("resurrect adopted=%d errored=%d, want 2/0", started, errored)
 	}
@@ -457,11 +464,18 @@ func TestDaemonClusterAdoptedWorkerRejoinsPool(t *testing.T) {
 	if len(views) != 2 {
 		t.Fatalf("registry after adopt: %d apps, want 2", len(views))
 	}
-	victim := views[0]
-	if victim.Runtime.Pid == 0 {
-		t.Fatal("adopted worker has no pid")
+	// Verify both identities before allowing cleanup or the crash signal.
+	for _, v := range views {
+		if pid, ok := original[v.ID]; !ok || v.Runtime.Pid != pid {
+			t.Fatalf("unexpected adopted worker id=%d pid=%d, original workers %v", v.ID, v.Runtime.Pid, original)
+		}
 	}
-
+	t.Cleanup(func() {
+		for _, v := range srv2.sup.List() {
+			_ = srv2.sup.Stop(fmt.Sprint(v.ID))
+		}
+	})
+	victim := views[0]
 	// Crash one adopted worker; its replacement must serve on the shared
 	// port next to the survivor (two distinct pids, the dead one excluded).
 	if err := syscall.Kill(victim.Runtime.Pid, syscall.SIGKILL); err != nil {
