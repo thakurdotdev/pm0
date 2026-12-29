@@ -44,12 +44,13 @@ const MinNodeVersion = "23.2.0"
 // PreloadJS is injected with --require before the app loads, so the patch
 // is in place before any require/import of net-derived modules binds.
 //
-// Scope: only TCP binds are patched (positional listen(port[...]) and the
-// options-object form). Unix-socket paths (listen(path)) and pre-existing
-// handles (listen({fd}) / listen(handle)) are left untouched — SO_REUSEPORT
-// does not apply to them. dgram (UDP) is deliberately not patched: Node's
-// UDP bind has no reusePort option and PM2's cluster mode never shared UDP
-// handles across instances either.
+// Scope: only TCP binds are patched: positional listen([port[...]]), where
+// the port may be a number, a numeric string such as process.env.PORT, or
+// omitted, and the options-object form. Unix-socket paths (listen(path))
+// and pre-existing handles (listen({fd}) / listen(handle)) are left
+// untouched — SO_REUSEPORT does not apply to them. dgram (UDP) is
+// deliberately not patched: Node's UDP bind has no reusePort option and
+// PM2's cluster mode never shared UDP handles across instances either.
 const PreloadJS = `'use strict';
 // pm0 cluster-mode preload: SO_REUSEPORT for TCP listeners.
 // Cluster instances must all join the same kernel reuseport pool so the
@@ -72,6 +73,15 @@ const PreloadJS = `'use strict';
     return true;
   }
 
+  // Node's own rule for a positional first argument (net.js isPipeName): a
+  // string is a PORT when it parses as a non-negative number and a unix
+  // socket path otherwise. listen(process.env.PORT) always passes a string,
+  // so numbers alone are not enough. The value is handed through untouched:
+  // node validates it.
+  function isPortArg(v) {
+    return typeof v === 'number' || (typeof v === 'string' && Number(v) >= 0);
+  }
+
   function patchNetListen() {
     const origListen = net.Server.prototype.listen;
     net.Server.prototype.listen = function (...args) {
@@ -84,11 +94,12 @@ const PreloadJS = `'use strict';
         return origListen.apply(this, args);
       }
       // Positional form listen([port[, host[, backlog]]][, callback]).
-      // Only the numeric-port form is patched; string first args are unix
-      // socket paths and must not carry the flag.
-      if (args.length === 0 || typeof args[0] === 'number' || args[0] === undefined) {
-        const opts = { reusePort: true };
-        if (typeof args[0] === 'number') opts.port = args[0];
+      // Unix socket paths (non-numeric strings) must not carry the flag.
+      if (args.length === 0 || args[0] === undefined || isPortArg(args[0])) {
+        // An omitted or undefined port means "bind a random port" in the
+        // positional form, but the options form requires the property:
+        // without port: 0 node throws ERR_INVALID_ARG_VALUE.
+        const opts = { reusePort: true, port: args[0] === undefined ? 0 : args[0] };
         const rest = args.slice(1);
         if (rest.length > 0 && typeof rest[0] === 'string') {
           opts.host = rest.shift();

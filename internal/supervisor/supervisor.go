@@ -206,7 +206,15 @@ func (s *Supervisor) RegisterAt(cfg config.App, id int, h *proc.Handle, startedA
 	if _, taken := s.apps[id]; taken {
 		return fmt.Errorf("supervisor: pm_id %d already registered", id)
 	}
-	app, err := machine.Adopt(cfg, s.launcher, machine.Options{ID: id}, h, startedAt)
+	// The preload rides along like on every other registration path: the
+	// adopted tree already runs with it, but the actor relaunches the app on
+	// a crash or restart, and a cluster instance relaunched without the
+	// preload binds without SO_REUSEPORT and crash-loops on EADDRINUSE
+	// against its siblings.
+	app, err := machine.Adopt(cfg, s.launcher, machine.Options{
+		ID:                 id,
+		ClusterPreloadPath: s.clusterPreloadPath(),
+	}, h, startedAt)
 	if err != nil {
 		return err
 	}
