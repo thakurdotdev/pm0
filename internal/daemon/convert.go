@@ -254,6 +254,8 @@ func viewToProcessInfo(v supervisor.AppView, m *v1.Monit, redact bool) *v1.Proce
 		MinUptimeMs:           cfg.MinUptime.Milliseconds(),
 		MaxMemoryRestartBytes: cfg.MaxMemoryRestart,
 		RestartTime:           int32(snap.RestartTime),
+		Reloads:               int32(snap.Reloads),
+		BudgetExhausted:       snap.CreatedAtIsNull,
 		UnstableRestarts:      int32(snap.UnstableRestarts),
 		CreatedAt:             snap.CreatedAtMs,
 		PmUptime:              snap.PmUptimeMs,

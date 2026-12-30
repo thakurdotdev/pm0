@@ -27,7 +27,7 @@ func main() {
 	}
 	args := os.Args[2:]
 	switch os.Args[1] {
-	case "version":
+	case "version", "--version":
 		fmt.Printf("pm0 %s (%s)\n", version, commit)
 	case "doctor":
 		doctor()
@@ -108,6 +108,7 @@ Inspection:
   jlist                     JSON array, pm2-compatible (scripts parse it)
   describe, show <name|id>  one app in full
   logs [name]               out/err logs (--lines, --err, --out, --raw)
+                            --nostream prints the backlog and exits
   flush [name|id|all]       empty all or specific app log files
   env <name|id>             print the app's full child environment
 
@@ -122,7 +123,7 @@ Persistence & daemon:
   ping                      liveness probe (daemon metadata)
   daemon                    run the daemon in the foreground
   doctor                    report kernel/cgroup kill-path detection
-  version                   print version
+  version, --version        print version
   help                      this text
 
   startup                   install (root) or print the systemd unit that
@@ -130,11 +131,13 @@ Persistence & daemon:
   unstartup                 remove the startup unit
 
 Config files:
+  reload ecosystem.config.js  roll existing apps with fresh settings (--only, --env)
   start ecosystem.config.js batch-start apps from a PM2-shaped ecosystem
                             file (--only name[,name], --env <name> selects
                             env_<name>; JS runs sandboxed: no require/process/IO)
 
 Environment: PM0_HOME overrides ~/.pm0 (state root).
+  PM0_NO_UPDATE_NOTIFIER=1 disables automatic release checks and notices.
   PM0_PPROF_ADDR=127.0.0.1:6060 serves /debug/pprof on the daemon
   (localhost; unset by default). PM0_KILL_MODE forces a kill path.
   PM0_HTTP_ADDR=127.0.0.1:9615 (or unix:/path) exposes the local REST API on

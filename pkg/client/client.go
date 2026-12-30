@@ -343,6 +343,15 @@ func (c *Client) Reload(sel *v1.Selector) (*v1.ReloadProcessResponse, error) {
 	return c.Daemon.ReloadProcess(ctx, &v1.ReloadProcessRequest{Selector: sel})
 }
 
+// ReloadSpecs stages all selected families in a single daemon operation.
+// An empty selector matches nothing on older daemons that ignore updated_specs.
+func (c *Client) ReloadSpecs(specs []*v1.ProcessSpec) (*v1.ReloadProcessResponse, error) {
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("reload needs at least one spec")
+	}
+	return c.Daemon.ReloadProcess(context.Background(), &v1.ReloadProcessRequest{Selector: &v1.Selector{}, UpdatedSpecs: specs})
+}
+
 // Scale adjusts an app's instance count.
 func (c *Client) Scale(name string, delta int32) (*v1.ScaleProcessResponse, error) {
 	ctx, cancel := c.ctx(60 * time.Second)
@@ -352,9 +361,14 @@ func (c *Client) Scale(name string, delta int32) (*v1.ScaleProcessResponse, erro
 
 // List returns all apps.
 func (c *Client) List() (*v1.ListProcessesResponse, error) {
+	return c.ListWithUpdates(false)
+}
+
+// ListWithUpdates optionally requests a cached release tag for a terminal table.
+func (c *Client) ListWithUpdates(check bool) (*v1.ListProcessesResponse, error) {
 	ctx, cancel := c.ctx(10 * time.Second)
 	defer cancel()
-	return c.Daemon.ListProcesses(ctx, &v1.ListProcessesRequest{})
+	return c.Daemon.ListProcesses(ctx, &v1.ListProcessesRequest{CheckUpdates: check})
 }
 
 // Describe returns one app in full.

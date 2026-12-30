@@ -1,6 +1,6 @@
 //go:build linux
 
-// CLI plumbing: daemon auto-spawn (first command boots a detached daemon),
+// CLI plumbing: daemon auto-spawn (first mutation boots a detached daemon),
 // pm2-style argument partitioning, and small parsers.
 package main
 
@@ -22,15 +22,18 @@ import (
 	"github.com/pm0/pm0/pkg/client"
 )
 
-// dialDaemon connects, spawning a detached daemon when none answers yet —
+// dialDaemon connects and optionally spawns a detached daemon —
 // pm2's `pm2 start` behavior on a fresh host.
-func dialDaemon() (*client.Client, error) {
+func dialDaemon(spawn bool) (*client.Client, error) {
 	c, err := client.Dial("")
 	if err == nil {
-		if _, perr := c.Ping(); perr == nil {
+		if _, err = c.Ping(); err == nil {
 			return c, nil
 		}
 		_ = c.Close()
+	}
+	if !spawn {
+		return nil, fmt.Errorf("cannot reach daemon at %s (check user and PM0_HOME): %w", store.SocketPath(), err)
 	}
 	scoped := wantUserScope()
 	exited, serr := spawnDaemon(scoped)

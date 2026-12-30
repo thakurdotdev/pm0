@@ -1053,6 +1053,7 @@ func (x *DeleteProcessResponse) GetAffectedPmIds() []int32 {
 type ReloadProcessRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Selector      *Selector              `protobuf:"bytes,1,opt,name=selector,proto3" json:"selector,omitempty"`
+	UpdatedSpecs  []*ProcessSpec         `protobuf:"bytes,2,rep,name=updated_specs,json=updatedSpecs,proto3" json:"updated_specs,omitempty"` // full replacements, committed together
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1090,6 +1091,13 @@ func (*ReloadProcessRequest) Descriptor() ([]byte, []int) {
 func (x *ReloadProcessRequest) GetSelector() *Selector {
 	if x != nil {
 		return x.Selector
+	}
+	return nil
+}
+
+func (x *ReloadProcessRequest) GetUpdatedSpecs() []*ProcessSpec {
+	if x != nil {
+		return x.UpdatedSpecs
 	}
 	return nil
 }
@@ -1236,6 +1244,7 @@ func (x *ScaleProcessResponse) GetAffectedPmIds() []int32 {
 
 type ListProcessesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	CheckUpdates  bool                   `protobuf:"varint,1,opt,name=check_updates,json=checkUpdates,proto3" json:"check_updates,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1270,8 +1279,16 @@ func (*ListProcessesRequest) Descriptor() ([]byte, []int) {
 	return file_daemon_proto_rawDescGZIP(), []int{16}
 }
 
+func (x *ListProcessesRequest) GetCheckUpdates() bool {
+	if x != nil {
+		return x.CheckUpdates
+	}
+	return false
+}
+
 type ListProcessesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	LatestVersion string                 `protobuf:"bytes,2,opt,name=latest_version,json=latestVersion,proto3" json:"latest_version,omitempty"`
 	Processes     []*ProcessInfo         `protobuf:"bytes,1,rep,name=processes,proto3" json:"processes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1305,6 +1322,13 @@ func (x *ListProcessesResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ListProcessesResponse.ProtoReflect.Descriptor instead.
 func (*ListProcessesResponse) Descriptor() ([]byte, []int) {
 	return file_daemon_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ListProcessesResponse) GetLatestVersion() string {
+	if x != nil {
+		return x.LatestVersion
+	}
+	return ""
 }
 
 func (x *ListProcessesResponse) GetProcesses() []*ProcessInfo {
@@ -1994,6 +2018,8 @@ type ProcessEnv struct {
 	CreatedAtPresent         bool    `protobuf:"varint,37,opt,name=created_at_present,json=createdAtPresent,proto3" json:"created_at_present,omitempty"`
 	ExpBackoffRestartDelayMs int64   `protobuf:"varint,38,opt,name=exp_backoff_restart_delay_ms,json=expBackoffRestartDelayMs,proto3" json:"exp_backoff_restart_delay_ms,omitempty"` // observed pm2 option echo
 	StopExitCodes            []int32 `protobuf:"varint,39,rep,packed,name=stop_exit_codes,json=stopExitCodes,proto3" json:"stop_exit_codes,omitempty"`                               // observed pm2 option echo
+	Reloads                  int32   `protobuf:"varint,40,opt,name=reloads,proto3" json:"reloads,omitempty"`
+	BudgetExhausted          bool    `protobuf:"varint,41,opt,name=budget_exhausted,json=budgetExhausted,proto3" json:"budget_exhausted,omitempty"`
 	unknownFields            protoimpl.UnknownFields
 	sizeCache                protoimpl.SizeCache
 }
@@ -2301,6 +2327,20 @@ func (x *ProcessEnv) GetStopExitCodes() []int32 {
 	return nil
 }
 
+func (x *ProcessEnv) GetReloads() int32 {
+	if x != nil {
+		return x.Reloads
+	}
+	return 0
+}
+
+func (x *ProcessEnv) GetBudgetExhausted() bool {
+	if x != nil {
+		return x.BudgetExhausted
+	}
+	return false
+}
+
 // ProcessInfo mirrors the top-level jlist entry. The M2 JSON layer renders
 // { pid, pm_id, name, monit, pm2_env } with exact PM2 key names; this message
 // is the typed backing store, not the wire-JSON shape itself.
@@ -2478,18 +2518,21 @@ const file_daemon_proto_rawDesc = "" +
 	"\x14DeleteProcessRequest\x12,\n" +
 	"\bselector\x18\x01 \x01(\v2\x10.pm0.v1.SelectorR\bselector\"?\n" +
 	"\x15DeleteProcessResponse\x12&\n" +
-	"\x0faffected_pm_ids\x18\x01 \x03(\x05R\raffectedPmIds\"D\n" +
+	"\x0faffected_pm_ids\x18\x01 \x03(\x05R\raffectedPmIds\"~\n" +
 	"\x14ReloadProcessRequest\x12,\n" +
-	"\bselector\x18\x01 \x01(\v2\x10.pm0.v1.SelectorR\bselector\"?\n" +
+	"\bselector\x18\x01 \x01(\v2\x10.pm0.v1.SelectorR\bselector\x128\n" +
+	"\rupdated_specs\x18\x02 \x03(\v2\x13.pm0.v1.ProcessSpecR\fupdatedSpecs\"?\n" +
 	"\x15ReloadProcessResponse\x12&\n" +
 	"\x0faffected_pm_ids\x18\x01 \x03(\x05R\raffectedPmIds\"?\n" +
 	"\x13ScaleProcessRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05delta\x18\x02 \x01(\x05R\x05delta\">\n" +
 	"\x14ScaleProcessResponse\x12&\n" +
-	"\x0faffected_pm_ids\x18\x01 \x03(\x05R\raffectedPmIds\"\x16\n" +
-	"\x14ListProcessesRequest\"J\n" +
-	"\x15ListProcessesResponse\x121\n" +
+	"\x0faffected_pm_ids\x18\x01 \x03(\x05R\raffectedPmIds\";\n" +
+	"\x14ListProcessesRequest\x12#\n" +
+	"\rcheck_updates\x18\x01 \x01(\bR\fcheckUpdates\"q\n" +
+	"\x15ListProcessesResponse\x12%\n" +
+	"\x0elatest_version\x18\x02 \x01(\tR\rlatestVersion\x121\n" +
 	"\tprocesses\x18\x01 \x03(\v2\x13.pm0.v1.ProcessInfoR\tprocesses\"F\n" +
 	"\x16DescribeProcessRequest\x12,\n" +
 	"\bselector\x18\x01 \x01(\v2\x10.pm0.v1.SelectorR\bselector\"H\n" +
@@ -2528,7 +2571,7 @@ const file_daemon_proto_rawDesc = "" +
 	"\x12KillDaemonResponse\"1\n" +
 	"\x05Monit\x12\x16\n" +
 	"\x06memory\x18\x01 \x01(\x03R\x06memory\x12\x10\n" +
-	"\x03cpu\x18\x02 \x01(\x01R\x03cpu\"\xb1\v\n" +
+	"\x03cpu\x18\x02 \x01(\x01R\x03cpu\"\xf6\v\n" +
 	"\n" +
 	"ProcessEnv\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
@@ -2575,7 +2618,9 @@ const file_daemon_proto_rawDesc = "" +
 	"\x10restart_delay_ms\x18$ \x01(\x03R\x0erestartDelayMs\x12,\n" +
 	"\x12created_at_present\x18% \x01(\bR\x10createdAtPresent\x12>\n" +
 	"\x1cexp_backoff_restart_delay_ms\x18& \x01(\x03R\x18expBackoffRestartDelayMs\x12&\n" +
-	"\x0fstop_exit_codes\x18' \x03(\x05R\rstopExitCodes\x1a6\n" +
+	"\x0fstop_exit_codes\x18' \x03(\x05R\rstopExitCodes\x12\x18\n" +
+	"\areloads\x18( \x01(\x05R\areloads\x12)\n" +
+	"\x10budget_exhausted\x18) \x01(\bR\x0fbudgetExhausted\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xea\x01\n" +
@@ -2676,48 +2721,49 @@ var file_daemon_proto_depIdxs = []int32{
 	5,  // 5: pm0.v1.RestartProcessRequest.updated_spec:type_name -> pm0.v1.ProcessSpec
 	2,  // 6: pm0.v1.DeleteProcessRequest.selector:type_name -> pm0.v1.Selector
 	2,  // 7: pm0.v1.ReloadProcessRequest.selector:type_name -> pm0.v1.Selector
-	34, // 8: pm0.v1.ListProcessesResponse.processes:type_name -> pm0.v1.ProcessInfo
-	2,  // 9: pm0.v1.DescribeProcessRequest.selector:type_name -> pm0.v1.Selector
-	34, // 10: pm0.v1.DescribeProcessResponse.process:type_name -> pm0.v1.ProcessInfo
-	2,  // 11: pm0.v1.StreamLogsRequest.selector:type_name -> pm0.v1.Selector
-	1,  // 12: pm0.v1.LogLine.stream:type_name -> pm0.v1.LogLine.Stream
-	36, // 13: pm0.v1.ProcessEnv.env:type_name -> pm0.v1.ProcessEnv.EnvEntry
-	0,  // 14: pm0.v1.ProcessInfo.status:type_name -> pm0.v1.ProcessStatus
-	32, // 15: pm0.v1.ProcessInfo.monit:type_name -> pm0.v1.Monit
-	33, // 16: pm0.v1.ProcessInfo.pm2_env:type_name -> pm0.v1.ProcessEnv
-	3,  // 17: pm0.v1.Daemon.Ping:input_type -> pm0.v1.PingRequest
-	6,  // 18: pm0.v1.Daemon.StartProcess:input_type -> pm0.v1.StartProcessRequest
-	8,  // 19: pm0.v1.Daemon.StopProcess:input_type -> pm0.v1.StopProcessRequest
-	10, // 20: pm0.v1.Daemon.RestartProcess:input_type -> pm0.v1.RestartProcessRequest
-	12, // 21: pm0.v1.Daemon.DeleteProcess:input_type -> pm0.v1.DeleteProcessRequest
-	14, // 22: pm0.v1.Daemon.ReloadProcess:input_type -> pm0.v1.ReloadProcessRequest
-	16, // 23: pm0.v1.Daemon.ScaleProcess:input_type -> pm0.v1.ScaleProcessRequest
-	18, // 24: pm0.v1.Daemon.ListProcesses:input_type -> pm0.v1.ListProcessesRequest
-	20, // 25: pm0.v1.Daemon.DescribeProcess:input_type -> pm0.v1.DescribeProcessRequest
-	22, // 26: pm0.v1.Daemon.StreamLogs:input_type -> pm0.v1.StreamLogsRequest
-	24, // 27: pm0.v1.Daemon.Save:input_type -> pm0.v1.SaveRequest
-	26, // 28: pm0.v1.Daemon.Resurrect:input_type -> pm0.v1.ResurrectRequest
-	28, // 29: pm0.v1.Daemon.UpdateDaemon:input_type -> pm0.v1.UpdateDaemonRequest
-	30, // 30: pm0.v1.Daemon.KillDaemon:input_type -> pm0.v1.KillDaemonRequest
-	4,  // 31: pm0.v1.Daemon.Ping:output_type -> pm0.v1.PingResponse
-	7,  // 32: pm0.v1.Daemon.StartProcess:output_type -> pm0.v1.StartProcessResponse
-	9,  // 33: pm0.v1.Daemon.StopProcess:output_type -> pm0.v1.StopProcessResponse
-	11, // 34: pm0.v1.Daemon.RestartProcess:output_type -> pm0.v1.RestartProcessResponse
-	13, // 35: pm0.v1.Daemon.DeleteProcess:output_type -> pm0.v1.DeleteProcessResponse
-	15, // 36: pm0.v1.Daemon.ReloadProcess:output_type -> pm0.v1.ReloadProcessResponse
-	17, // 37: pm0.v1.Daemon.ScaleProcess:output_type -> pm0.v1.ScaleProcessResponse
-	19, // 38: pm0.v1.Daemon.ListProcesses:output_type -> pm0.v1.ListProcessesResponse
-	21, // 39: pm0.v1.Daemon.DescribeProcess:output_type -> pm0.v1.DescribeProcessResponse
-	23, // 40: pm0.v1.Daemon.StreamLogs:output_type -> pm0.v1.LogLine
-	25, // 41: pm0.v1.Daemon.Save:output_type -> pm0.v1.SaveResponse
-	27, // 42: pm0.v1.Daemon.Resurrect:output_type -> pm0.v1.ResurrectResponse
-	29, // 43: pm0.v1.Daemon.UpdateDaemon:output_type -> pm0.v1.UpdateDaemonEvent
-	31, // 44: pm0.v1.Daemon.KillDaemon:output_type -> pm0.v1.KillDaemonResponse
-	31, // [31:45] is the sub-list for method output_type
-	17, // [17:31] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	5,  // 8: pm0.v1.ReloadProcessRequest.updated_specs:type_name -> pm0.v1.ProcessSpec
+	34, // 9: pm0.v1.ListProcessesResponse.processes:type_name -> pm0.v1.ProcessInfo
+	2,  // 10: pm0.v1.DescribeProcessRequest.selector:type_name -> pm0.v1.Selector
+	34, // 11: pm0.v1.DescribeProcessResponse.process:type_name -> pm0.v1.ProcessInfo
+	2,  // 12: pm0.v1.StreamLogsRequest.selector:type_name -> pm0.v1.Selector
+	1,  // 13: pm0.v1.LogLine.stream:type_name -> pm0.v1.LogLine.Stream
+	36, // 14: pm0.v1.ProcessEnv.env:type_name -> pm0.v1.ProcessEnv.EnvEntry
+	0,  // 15: pm0.v1.ProcessInfo.status:type_name -> pm0.v1.ProcessStatus
+	32, // 16: pm0.v1.ProcessInfo.monit:type_name -> pm0.v1.Monit
+	33, // 17: pm0.v1.ProcessInfo.pm2_env:type_name -> pm0.v1.ProcessEnv
+	3,  // 18: pm0.v1.Daemon.Ping:input_type -> pm0.v1.PingRequest
+	6,  // 19: pm0.v1.Daemon.StartProcess:input_type -> pm0.v1.StartProcessRequest
+	8,  // 20: pm0.v1.Daemon.StopProcess:input_type -> pm0.v1.StopProcessRequest
+	10, // 21: pm0.v1.Daemon.RestartProcess:input_type -> pm0.v1.RestartProcessRequest
+	12, // 22: pm0.v1.Daemon.DeleteProcess:input_type -> pm0.v1.DeleteProcessRequest
+	14, // 23: pm0.v1.Daemon.ReloadProcess:input_type -> pm0.v1.ReloadProcessRequest
+	16, // 24: pm0.v1.Daemon.ScaleProcess:input_type -> pm0.v1.ScaleProcessRequest
+	18, // 25: pm0.v1.Daemon.ListProcesses:input_type -> pm0.v1.ListProcessesRequest
+	20, // 26: pm0.v1.Daemon.DescribeProcess:input_type -> pm0.v1.DescribeProcessRequest
+	22, // 27: pm0.v1.Daemon.StreamLogs:input_type -> pm0.v1.StreamLogsRequest
+	24, // 28: pm0.v1.Daemon.Save:input_type -> pm0.v1.SaveRequest
+	26, // 29: pm0.v1.Daemon.Resurrect:input_type -> pm0.v1.ResurrectRequest
+	28, // 30: pm0.v1.Daemon.UpdateDaemon:input_type -> pm0.v1.UpdateDaemonRequest
+	30, // 31: pm0.v1.Daemon.KillDaemon:input_type -> pm0.v1.KillDaemonRequest
+	4,  // 32: pm0.v1.Daemon.Ping:output_type -> pm0.v1.PingResponse
+	7,  // 33: pm0.v1.Daemon.StartProcess:output_type -> pm0.v1.StartProcessResponse
+	9,  // 34: pm0.v1.Daemon.StopProcess:output_type -> pm0.v1.StopProcessResponse
+	11, // 35: pm0.v1.Daemon.RestartProcess:output_type -> pm0.v1.RestartProcessResponse
+	13, // 36: pm0.v1.Daemon.DeleteProcess:output_type -> pm0.v1.DeleteProcessResponse
+	15, // 37: pm0.v1.Daemon.ReloadProcess:output_type -> pm0.v1.ReloadProcessResponse
+	17, // 38: pm0.v1.Daemon.ScaleProcess:output_type -> pm0.v1.ScaleProcessResponse
+	19, // 39: pm0.v1.Daemon.ListProcesses:output_type -> pm0.v1.ListProcessesResponse
+	21, // 40: pm0.v1.Daemon.DescribeProcess:output_type -> pm0.v1.DescribeProcessResponse
+	23, // 41: pm0.v1.Daemon.StreamLogs:output_type -> pm0.v1.LogLine
+	25, // 42: pm0.v1.Daemon.Save:output_type -> pm0.v1.SaveResponse
+	27, // 43: pm0.v1.Daemon.Resurrect:output_type -> pm0.v1.ResurrectResponse
+	29, // 44: pm0.v1.Daemon.UpdateDaemon:output_type -> pm0.v1.UpdateDaemonEvent
+	31, // 45: pm0.v1.Daemon.KillDaemon:output_type -> pm0.v1.KillDaemonResponse
+	32, // [32:46] is the sub-list for method output_type
+	18, // [18:32] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_daemon_proto_init() }

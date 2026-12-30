@@ -417,3 +417,69 @@ func newRunner(t *testing.T, s scenario) *runner {
 	})
 	return r
 }
+
+func TestInspectionDoesNotSpawn(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("PM0_HOME", home)
+	for _, args := range [][]string{{"status"}, {"jlist"}, {"show", "web"}, {"logs", "--nostream"}, {"env", "web"}, {"ping"}} {
+		out, err := exec.Command(pm0Bin, args...).CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte(home)) {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("unexpected daemon home: %v", err)
+	}
+	r := runner{bin: pm0Bin, home: home}
+	if r.pm0(t, "--version") != r.pm0(t, "version") || !strings.Contains(r.pm0(t, "help"), "--nostream") {
+		t.Fatal("version alias or logs help missing")
+	}
+}
+
+func TestEcosystemReload(t *testing.T) {
+	r := newRunner(t, scenario{name: "reload"})
+	path := filepath.Join(r.home, "ecosystem.config.js")
+	write := func(arg string) {
+		data := fmt.Sprintf(`module.exports={apps:[
+ {name:"worker",script:"/bin/sleep",args:[%q],min_uptime:100,autorestart:false,env_production:{PM0_TEST_RELEASE:"next"}},
+ {name:"other",script:"/bin/sleep",args:["60"]}]}`, arg)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type process struct {
+		ID  int `json:"pm_id"`
+		PID int `json:"pid"`
+		Env struct {
+			Args     []string          `json:"args"`
+			Env      map[string]string `json:"env"`
+			Restarts int               `json:"restart_time"`
+		} `json:"pm2_env"`
+	}
+	list := func() []process {
+		var ps []process
+		if err := json.Unmarshal([]byte(r.pm0(t, "jlist")), &ps); err != nil || len(ps) != 2 {
+			t.Fatalf("list: %v, count %d", err, len(ps))
+		}
+		return ps
+	}
+	write("60")
+	r.pm0(t, "start", path)
+	before := list()
+	write("90")
+	r.pm0(t, "reload", path, "--only", "worker", "--env", "production")
+	after := list()
+	w := after[0]
+	if w.ID != before[0].ID || w.PID == before[0].PID || w.Env.Args[0] != "90" || w.Env.Env["PM0_TEST_RELEASE"] != "next" || w.Env.Restarts != 1 || after[1].PID != before[1].PID {
+		t.Fatal("expected only worker to roll with new settings")
+	}
+	write("invalid")
+	cmd := exec.Command(r.bin, "reload", path, "--only", "worker")
+	cmd.Env = append(os.Environ(), "PM0_HOME="+r.home)
+	if err := cmd.Run(); err == nil {
+		t.Fatal("bad replacement succeeded")
+	}
+	if got := list()[0]; got.PID != w.PID || got.Env.Args[0] != "90" || got.Env.Restarts != 1 {
+		t.Fatal("failed reload did not preserve previous worker")
+	}
+}

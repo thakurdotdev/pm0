@@ -222,6 +222,7 @@ message DeleteProcessResponse {
 
 message ReloadProcessRequest {
   Selector selector = 1;
+  repeated ProcessSpec updated_specs = 2; // full replacements, committed together
 }
 
 message ReloadProcessResponse {
@@ -239,9 +240,10 @@ message ScaleProcessResponse {
 
 // --- inspection -------------------------------------------------------------
 
-message ListProcessesRequest {}
+message ListProcessesRequest { bool check_updates = 1; }
 
 message ListProcessesResponse {
+  string latest_version = 2;
   repeated ProcessInfo processes = 1;
 }
 
@@ -363,6 +365,8 @@ message ProcessEnv {
   bool created_at_present = 37;
   int64 exp_backoff_restart_delay_ms = 38; // observed pm2 option echo
   repeated int32 stop_exit_codes = 39; // observed pm2 option echo
+  int32 reloads = 40;
+  bool budget_exhausted = 41;
 }
 
 // ProcessInfo mirrors the top-level jlist entry. The M2 JSON layer renders

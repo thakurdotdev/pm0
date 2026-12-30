@@ -278,8 +278,10 @@ func TestDaemonCrashLoopErrored(t *testing.T) {
 	v, _ := c.Describe(&v1.Selector{PmIds: []int32{id}})
 	env := v.GetProcess().GetPm2Env()
 	// Observed pm2: parking errored RESETS unstable_restarts to 0 and nulls
-	// created_at (God.handleExit) — the display never shows the counter
-	// that tripped the budget.
+	// created_at (God.handleExit). The CLI displays exhaustion separately.
+	if !env.GetBudgetExhausted() {
+		t.Error("missing exhausted budget flag")
+	}
 	if env.GetUnstableRestarts() != 0 {
 		t.Errorf("unstable_restarts = %d, want 0 (errored park resets it)", env.GetUnstableRestarts())
 	}
@@ -365,6 +367,9 @@ func TestDaemonSaveResurrect(t *testing.T) {
 	name := harness.UniqueName("persist")
 	id := startViaClient(t, c, name, "--exit-after", "600000")
 
+	if _, err := c.Reload(&v1.Selector{PmIds: []int32{id}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Save(); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -392,6 +397,9 @@ func TestDaemonSaveResurrect(t *testing.T) {
 	v := srv2.sup.List()
 	if len(v) != 1 || int32(v[0].ID) != id {
 		t.Fatalf("registry after adopt: %+v (want pm_id %d)", v, id)
+	}
+	if v[0].Runtime.Reloads != 1 || v[0].Runtime.RestartTime != 1 {
+		t.Fatal("lost counters during adoption")
 	}
 	if v[0].Runtime.Status != "online" {
 		t.Fatalf("adopted app status %q, want online", v[0].Runtime.Status)
@@ -526,5 +534,60 @@ func TestDaemonDescribeMatchesLowestId(t *testing.T) {
 	}
 	if v.GetProcess().GetName() != name+"-0" {
 		t.Fatalf("describe returned %q, want %q", v.GetProcess().GetName(), name+"-0")
+	}
+}
+
+func TestConfigReloadFamilyAndRollback(t *testing.T) {
+	_, c := startServer(t)
+	spec := func(name string) *v1.ProcessSpec {
+		return &v1.ProcessSpec{Name: name, Script: "/bin/sleep", Args: []string{"60"}, MinUptimeMs: 200, ListenTimeoutMs: 75}
+	}
+	name := harness.UniqueName("job")
+	standalone := spec(name + "-1")
+	other := spec("other")
+	if _, err := c.Start([]*v1.ProcessSpec{standalone, other}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReloadSpecs([]*v1.ProcessSpec{spec(name)}); err == nil {
+		t.Fatal("unrelated numeric suffix matched")
+	}
+	first := spec(standalone.Name)
+	first.Args = []string{"75"}
+	other.Args = []string{"invalid"}
+	before, _ := c.List()
+	if _, err := c.ReloadSpecs([]*v1.ProcessSpec{first, other}); err == nil || !strings.Contains(err.Error(), "pm_id 1") {
+		t.Fatalf("expected second app failure: %v", err)
+	}
+	after, _ := c.List()
+	for i, p := range after.Processes {
+		if p.Pid != before.Processes[i].Pid || p.Pm2Env.Args[0] != "60" || p.Pm2Env.Reloads != 0 {
+			t.Fatalf("worker %d not rolled back", i)
+		}
+	}
+	family := spec(harness.UniqueName("family"))
+	family.Instances = 2
+	if _, err := c.Start([]*v1.ProcessSpec{family}); err != nil {
+		t.Fatal(err)
+	}
+	family.Args = []string{"90"}
+	resp, err := c.ReloadSpecs([]*v1.ProcessSpec{family, first})
+	if err != nil || len(resp.GetAffectedPmIds()) != 3 {
+		t.Fatalf("reload with long min_uptime: %v %v", resp, err)
+	}
+	if _, err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Delete(&v1.Selector{All: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Resurrect(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReloadSpecs([]*v1.ProcessSpec{family}); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := c.List()
+	if len(restored.Processes) != 4 || restored.Processes[2].Pm2Env.Reloads != 2 || restored.Processes[2].Pm2Env.RestartTime != 2 {
+		t.Fatal("lost saved family or counters")
 	}
 }

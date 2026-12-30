@@ -45,10 +45,7 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// cmdStartEcosystem implements `pm0 start <ecosystem file>`. All apps
-// (after --only filtering) go to the daemon in ONE Start RPC so their
-// pm_ids stay adjacent, mirroring a pm2 ecosystem start.
-func cmdStartEcosystem(path, only, envSelect string, extraEnv map[string]string) {
+func ecosystemSpecs(path, only, envSelect string, extraEnv map[string]string) []*v1.ProcessSpec {
 	eas, err := config.ParseEcosystemFile(path)
 	if err != nil {
 		fatalf("%v", err)
@@ -66,7 +63,7 @@ func cmdStartEcosystem(path, only, envSelect string, extraEnv map[string]string)
 
 	callerCwd, err := os.Getwd()
 	if err != nil {
-		fatalf("start: resolve cwd: %v", err)
+		fatalf("resolve cwd: %v", err)
 	}
 	specs := make([]*v1.ProcessSpec, 0, len(eas))
 	for _, ea := range eas {
@@ -80,12 +77,20 @@ func cmdStartEcosystem(path, only, envSelect string, extraEnv map[string]string)
 		specs = append(specs, sp)
 	}
 	if want != nil && len(specs) == 0 {
-		fatalf("start: --only %q matched none of the ecosystem apps", only)
+		fatalf("--only %q matched none of the ecosystem apps", only)
 	}
 	if len(specs) == 0 {
-		fatalf("start: ecosystem file has no apps")
+		fatalf("ecosystem file has no apps")
 	}
 
+	return specs
+}
+
+// cmdStartEcosystem implements `pm0 start <ecosystem file>`. All apps
+// (after --only filtering) go to the daemon in ONE Start RPC so their
+// pm_ids stay adjacent, mirroring a pm2 ecosystem start.
+func cmdStartEcosystem(path, only, envSelect string, extraEnv map[string]string) {
+	specs := ecosystemSpecs(path, only, envSelect, extraEnv)
 	c := mustDial()
 	opStart := time.Now()
 
@@ -222,7 +227,7 @@ func cmdEnv(args []string) {
 	if len(positional) != 1 {
 		fatalf("env: usage: pm0 env <name|pm_id>")
 	}
-	c := mustDial()
+	c := mustConnect(false)
 	resp, err := c.Describe(selector(positional))
 	if err != nil {
 		fatalf("env: %v", err)

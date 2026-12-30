@@ -13,9 +13,9 @@ Documentation & Benchmarks: [pm0.thakur.dev](https://pm0.thakur.dev)
 ```text
 $ pm0 start api.js -i max        # cluster mode, one port, N workers
 $ pm0 status
-name │ id │ mode    │ pid  │ uptime │ ↺ │ status │ cpu  │ mem
-api  │ 0  │ cluster │ 7731 │ 12s    │ 0 │ online │ 0.0% │ 46.6mb
-api  │ 1  │ cluster │ 7738 │ 12s    │ 0 │ online │ 0.0% │ 46.6mb
+id │ app │ mode    │ status │ port  │ pid  │ uptime │ crashes │ reloads │ cpu  │ mem
+ 0 │ api │ cluster │ online │ :3000 │ 7731 │ 12s    │       0 │       0 │ 0.0% │ 46.6mb
+ 1 │ api │ cluster │ online │ :3000 │ 7738 │ 12s    │       0 │       0 │ 0.0% │ 46.6mb
 $ pm0 reload api                 # rolling zero-downtime reload
 ```
 
@@ -119,17 +119,28 @@ Full guide: [Starting Your App](https://pm0.thakur.dev/docs/starting-apps).
 ### Process Management
 
 ```sh
+pm0 --version                        # Same as pm0 version
 pm0 status                           # View process status table
 pm0 logs web --lines 100             # Stream logs with backlog
+pm0 logs web --lines 100 --nostream  # Print backlog and exit
 pm0 describe web                     # Detailed app metadata, uptime, and memory
 pm0 scale web +2                     # Scale cluster workers up (+2) or down (-1)
-pm0 reload web                       # Rolling zero-downtime reload
+pm0 reload web                       # Reuse the current settings
+pm0 reload ecosystem.config.js --only web --env production
 pm0 restart web                      # Hard restart
 pm0 stop web                         # Stop process
 pm0 delete web                       # Remove process from supervision
 ```
 
+Inspection commands connect to the daemon under `PM0_HOME` (default `~/.pm0`). If none answers, check the user and home directory. Only commands that change state can start a daemon.
+
+The **crashes** column shows the current unstable restart count used by `max_restarts`. If the app exhausts its budget, the table shows the limit until a manual restart or reload. **Reloads** counts rolling replacements. Both the reload count and total restart count are saved by `pm0 save` and `pm0 update` and restored on resurrection. The PM2-compatible `jlist` field `restart_time` still includes manual and automatic restarts and reloads.
+
+File-based reload reads the full settings again for each selected app. Use `start` for new apps and `scale` for instance count changes. Workers keep their IDs. pm0 validates the selected apps together and retains the originals until all replacements pass. If one fails, pm0 rolls back the batch. Allow temporary capacity for both sets of workers. When the port can be shared, the old worker serves until the replacement passes its readiness checks. An exclusive port requires a brief stop first. Update the running daemon after installing a new binary to enable config reload and reload counts.
+
 ### Upgrading pm0
+
+Interactive process tables can show a one-line update notice. The first request schedules a background release check in the daemon. Later tables use the cached result for 24 hours. Pipes, CI, logs and JSON output skip checks and notices. Set `PM0_NO_UPDATE_NOTIFIER=1` to opt out. Use `NO_COLOR=1` for plain text.
 
 ```sh
 pm0 upgrade --check                  # is a newer release out?
