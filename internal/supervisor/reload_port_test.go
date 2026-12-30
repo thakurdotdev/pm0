@@ -61,6 +61,9 @@ func assertReloaded(t *testing.T, s *Supervisor, id int, before AppView, addr st
 	if after.Runtime.RestartTime != before.Runtime.RestartTime+1 {
 		t.Fatalf("restart_time = %d, want %d", after.Runtime.RestartTime, before.Runtime.RestartTime+1)
 	}
+	if after.Runtime.Reloads != before.Runtime.Reloads+1 || after.Runtime.UnstableRestarts != 0 {
+		t.Fatalf("reloads=%d unstable=%d", after.Runtime.Reloads, after.Runtime.UnstableRestarts)
+	}
 	if _, parked := s.apps[parkKey(id)]; parked {
 		t.Fatal("reload left a parked slot")
 	}
@@ -96,4 +99,28 @@ func TestReloadForkPortWithReuseport(t *testing.T) {
 		t.Fatalf("reload = %v, %v", affected, err)
 	}
 	assertReloaded(t, s, id, before, addr)
+}
+
+func TestReloadConfigRestoresExclusiveListenerOnFailure(t *testing.T) {
+	s := newSupervisor(t)
+	addr := freePort(t)
+	id, before := startListener(t, s, "exclusive-rollback", addr, false)
+	bad := before.Config
+	bad.Script = t.TempDir() + "/missing"
+	updates := map[int]ReloadConfig{id: {Serial: before.Serial, Config: bad}}
+	if _, err := s.ReloadWithConfigs([]int{id}, updates); err == nil {
+		t.Fatal("missing executable should fail reload")
+	}
+	after, ok := s.Describe(strconv.Itoa(id))
+	if !ok || after.Serial != before.Serial || after.Config.Script != before.Config.Script || after.Runtime.Reloads != 0 {
+		t.Fatal("failed reload should restore original settings and counters")
+	}
+	harness.WaitFor(t, 5*time.Second, "original listener restored", func() bool {
+		c, err := net.Dial("tcp4", addr)
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	})
 }

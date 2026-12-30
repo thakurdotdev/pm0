@@ -30,8 +30,8 @@ const (
 func WriteListTable(w io.Writer, ps []*v1.ProcessInfo) {
 	color := isTerminal(w)
 
-	// pm0 column layout: id, app, mode, status, port, pid, uptime, ↺, cpu, mem
-	hdr := []string{"id", "app", "mode", "status", "port", "pid", "uptime", "↺", "cpu", "mem"}
+	// pm0 column layout: id, app, mode, status, port, pid, uptime, crashes, reloads, cpu, mem
+	hdr := []string{"id", "app", "mode", "status", "port", "pid", "uptime", "crashes", "reloads", "cpu", "mem"}
 	aligns := []alignment{
 		alignRight, // id
 		alignLeft,  // app
@@ -40,7 +40,8 @@ func WriteListTable(w io.Writer, ps []*v1.ProcessInfo) {
 		alignLeft,  // port
 		alignRight, // pid
 		alignLeft,  // uptime
-		alignRight, // ↺
+		alignRight, // crashes
+		alignRight, // reloads
 		alignRight, // cpu
 		alignRight, // mem
 	}
@@ -71,18 +72,18 @@ func WriteListTable(w io.Writer, ps []*v1.ProcessInfo) {
 
 		leaderPid := int(p.GetPid())
 		ports := portsByPid[leaderPid]
-		portRaw, portDisp := formatPorts(ports, color)
+		_, portDisp := formatPorts(ports, color)
 
-		restarts := p.GetPm2Env().GetRestartTime()
-		restartRaw := fmt.Sprint(restarts)
-		restartDisp := restartRaw
-		if color {
-			if restarts == 0 {
-				restartDisp = fmt.Sprintf("\033[90m%d\033[0m", restarts)
-			} else if restarts >= 10 {
-				restartDisp = fmt.Sprintf("\033[1;31m%d\033[0m", restarts)
-			} else {
-				restartDisp = fmt.Sprintf("\033[1;33m%d\033[0m", restarts)
+		env := p.GetPm2Env()
+		crashes := env.GetUnstableRestarts()
+		if env.GetBudgetExhausted() {
+			crashes = env.GetMaxRestarts()
+		}
+		crashDisp := fmt.Sprint(crashes)
+		if color && crashes > 0 {
+			crashDisp = fmt.Sprintf("\033[1;33m%d\033[0m", crashes)
+			if limit := env.GetMaxRestarts(); limit > 0 && crashes >= limit-1 {
+				crashDisp = fmt.Sprintf("\033[1;31m%d\033[0m", crashes)
 			}
 		}
 
@@ -108,28 +109,16 @@ func WriteListTable(w io.Writer, ps []*v1.ProcessInfo) {
 			}
 		}
 
-		rawRow := []string{
+		dispRow := []string{
 			fmt.Sprint(p.GetPmId()),
 			p.GetName(),
-			modeRaw,
-			stRaw,
-			portRaw,
-			pidString(p),
-			uptimeString(p.GetPm2Env().GetPmUptime(), stRaw),
-			restartRaw,
-			cpuRaw,
-			memRaw,
-		}
-
-		dispRow := []string{
-			rawRow[0],
-			rawRow[1],
 			modeDisp,
 			stDisp,
 			portDisp,
-			rawRow[5],
-			rawRow[6],
-			restartDisp,
+			pidString(p),
+			uptimeString(env.GetPmUptime(), stRaw),
+			crashDisp,
+			fmt.Sprint(env.GetReloads()),
 			cpuDisp,
 			memDisp,
 		}
@@ -425,14 +414,14 @@ func printFooterLine(w io.Writer, leftDisp, rightDisp string, tableWidth int, co
 
 	// Side-by-side with 2 spaces margin
 	needed := leftLen + rightLen + 4
-	if needed <= tableWidth {
+	if needed < tableWidth {
 		pad := tableWidth - 4 - leftLen - rightLen
 		fmt.Fprintf(w, "%s  %s%s%s  %s\n", bDiv, leftDisp, strings.Repeat(" ", pad), rightDisp, bDiv)
 		return
 	}
 
 	// Side-by-side with 1 space margin
-	if leftLen+rightLen+2 <= tableWidth {
+	if leftLen+rightLen+2 < tableWidth {
 		pad := tableWidth - 2 - leftLen - rightLen
 		fmt.Fprintf(w, "%s %s%s%s %s\n", bDiv, leftDisp, strings.Repeat(" ", pad), rightDisp, bDiv)
 		return
@@ -836,6 +825,7 @@ func WriteDescribe(w io.Writer, p *v1.ProcessInfo) {
 		{"namespace", e.GetNamespace()},
 		{"cwd", e.GetPmCwd()},
 		{"restarts", fmt.Sprint(e.GetRestartTime())},
+		{"reloads", fmt.Sprint(e.GetReloads())},
 		{"unstable restarts", fmt.Sprint(e.GetUnstableRestarts())},
 		{"uptime", uptimeString(e.GetPmUptime(), statusString(p.GetStatus()))},
 		{"created at", time.UnixMilli(e.GetCreatedAt()).Format(time.RFC3339)},

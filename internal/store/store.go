@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -152,8 +153,9 @@ func sinkDirs(name string) (logs, pids, safe string) {
 
 // Entry is one persisted app: its pm_id plus the resolved config.
 type Entry struct {
-	PMID int
-	App  config.App
+	PMID              int
+	Restarts, Reloads int
+	App               config.App
 }
 
 // Dump is the persisted app set.
@@ -167,6 +169,9 @@ type Dump struct {
 // milliseconds (pm2 numbers are ms too — readable diffs beat struct tags
 // on config.App, which would leak nanosecond internals into the file).
 type appRecord struct {
+	ForkFamily        string   `json:"fork_family,omitempty"`
+	Restarts          int      `json:"restart_time,omitempty"`
+	Reloads           int      `json:"reloads,omitempty"`
 	PMID              int      `json:"pm_id"`
 	Name              string   `json:"name"`
 	Script            string   `json:"pm_exec_path"`
@@ -309,6 +314,9 @@ func Load() (Dump, bool, error) {
 func appToRecord(e Entry) appRecord {
 	a := e.App
 	return appRecord{
+		ForkFamily:         a.ForkFamily,
+		Restarts:           e.Restarts,
+		Reloads:            e.Reloads,
 		PMID:               e.PMID,
 		Name:               a.Name,
 		Script:             a.Script,
@@ -368,6 +376,7 @@ func recordToApp(r appRecord) Entry {
 		ExecMode:               r.ExecMode,
 		Instances:              r.Instances,
 		Instance:               r.Instance,
+		ForkFamily:             r.ForkFamily,
 		Namespace:              r.Namespace,
 		Cwd:                    r.Cwd,
 		Autorestart:            r.Autorestart,
@@ -401,7 +410,16 @@ func recordToApp(r appRecord) Entry {
 		LogRotateRetain:   memRotateRetain(r.LogRotateRetain),
 		Env:               r.Env,
 	}
-	return Entry{PMID: r.PMID, App: a}
+	// Legacy multi-instance fork records stored the original instance
+	// count and generated name. Never infer membership from a suffix alone.
+	if a.ForkFamily == "" && a.ExecMode == "fork" && a.Instances > 1 {
+		if i := strings.LastIndexByte(a.Name, '-'); i > 0 {
+			if n, err := strconv.Atoi(a.Name[i+1:]); err == nil && n >= 0 {
+				a.ForkFamily = a.Name[:i]
+			}
+		}
+	}
+	return Entry{PMID: r.PMID, App: a, Restarts: r.Restarts, Reloads: r.Reloads}
 }
 
 // wireRotateMax / memRotateMax convert between the in-memory rotation

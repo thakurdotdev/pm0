@@ -68,9 +68,11 @@ func TestWriteListTable(t *testing.T) {
 			Pid:    1234,
 			Status: v1.ProcessStatus_PROCESS_STATUS_ONLINE,
 			Pm2Env: &v1.ProcessEnv{
-				ExecMode:    "fork_mode",
-				PmUptime:    nowMs,
-				RestartTime: 2,
+				ExecMode:         "fork_mode",
+				PmUptime:         nowMs,
+				RestartTime:      15,
+				UnstableRestarts: 2,
+				Reloads:          13,
 			},
 			Monit: &v1.Monit{
 				Cpu:    1.5,
@@ -83,9 +85,11 @@ func TestWriteListTable(t *testing.T) {
 			Pid:    0,
 			Status: v1.ProcessStatus_PROCESS_STATUS_ERRORED,
 			Pm2Env: &v1.ProcessEnv{
-				ExecMode:    "cluster_mode",
-				PmUptime:    0,
-				RestartTime: 5,
+				ExecMode:        "cluster_mode",
+				PmUptime:        0,
+				RestartTime:     5,
+				MaxRestarts:     6,
+				BudgetExhausted: true,
 			},
 			Monit: &v1.Monit{
 				Cpu:    0.0,
@@ -106,7 +110,7 @@ func TestWriteListTable(t *testing.T) {
 	}
 
 	// 2. Must contain headers in pm0 order
-	headers := []string{"id", "app", "mode", "status", "port", "pid", "uptime", "↺", "cpu", "mem"}
+	headers := []string{"id", "app", "mode", "status", "port", "pid", "uptime", "crashes", "reloads", "cpu", "mem"}
 	for _, h := range headers {
 		if !strings.Contains(out, h) {
 			t.Errorf("expected header %q in output, got:\n%s", h, out)
@@ -118,6 +122,21 @@ func TestWriteListTable(t *testing.T) {
 	for _, c := range expectedContent {
 		if !strings.Contains(out, c) {
 			t.Errorf("expected content %q in output, got:\n%s", c, out)
+		}
+	}
+
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "app-two") {
+			cells := strings.Split(line, "│")
+			if len(cells) < 10 || strings.TrimSpace(cells[8]) != "6" {
+				t.Errorf("expected exhausted crash count: %s", line)
+			}
+		}
+		if strings.Contains(line, "app-one") {
+			cells := strings.Split(line, "│")
+			if len(cells) < 10 || strings.TrimSpace(cells[8]) != "2" || strings.TrimSpace(cells[9]) != "13" {
+				t.Errorf("expected 2 crashes and 13 reloads: %s", line)
+			}
 		}
 	}
 
@@ -150,5 +169,15 @@ func TestReadSystemStats(t *testing.T) {
 	}
 	if stats.HasMem && stats.TotalMem == 0 {
 		t.Errorf("expected TotalMem > 0 when HasMem is true")
+	}
+}
+
+func TestFooterKeepsSeparator(t *testing.T) {
+	for _, width := range []int{12, 14} {
+		var b bytes.Buffer
+		printFooterLine(&b, "mem", "hostmem", width, false)
+		if strings.Contains(b.String(), "memhostmem") {
+			t.Fatalf("joined footer at width %d: %q", width, b.String())
+		}
 	}
 }

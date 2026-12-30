@@ -126,6 +126,15 @@ func (s *Supervisor) StartApp(cfg config.App) (int, error) {
 // race. A spawn failure still registers that app (parked errored); the
 // batch continues and the first error is returned.
 func (s *Supervisor) StartApps(cfgs []config.App, fill func(cfg config.App, id int) config.App) ([]int, error) {
+	return s.startApps(cfgs, fill, 0, 0)
+}
+
+// RestoreApp seeds the counters from a saved worker when its tree is gone.
+func (s *Supervisor) RestoreApp(cfg config.App, fill func(config.App, int) config.App, restarts, reloads int) ([]int, error) {
+	return s.startApps([]config.App{cfg}, fill, restarts, reloads)
+}
+
+func (s *Supervisor) startApps(cfgs []config.App, fill func(config.App, int) config.App, restarts, reloads int) ([]int, error) {
 	if len(cfgs) == 0 {
 		return nil, errors.New("supervisor: empty start batch")
 	}
@@ -148,6 +157,8 @@ func (s *Supervisor) StartApps(cfgs []config.App, fill func(cfg config.App, id i
 		}
 		app, err := machine.New(cfg, s.launcher, machine.Options{
 			ID:                 pid,
+			InitialRestarts:    restarts,
+			InitialReloads:     reloads,
 			ClusterPreloadPath: s.clusterPreloadPath(),
 		})
 		if err != nil {
@@ -200,7 +211,7 @@ func (s *Supervisor) StartReplacementAt(cfg config.App, id, prevRestarts int) er
 // RegisterAt registers an ALREADY-RUNNING app (adoption) at a specific
 // pm_id — dump-driven ids must survive update/resurrect (§3.2). The
 // machine actor starts in the adopted-online state; no spawn happens.
-func (s *Supervisor) RegisterAt(cfg config.App, id int, h *proc.Handle, startedAt time.Time) error {
+func (s *Supervisor) RegisterAt(cfg config.App, id int, h *proc.Handle, startedAt time.Time, restarts, reloads int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, taken := s.apps[id]; taken {
@@ -212,6 +223,8 @@ func (s *Supervisor) RegisterAt(cfg config.App, id int, h *proc.Handle, startedA
 	// preload binds without SO_REUSEPORT and crash-loops on EADDRINUSE
 	// against its siblings.
 	app, err := machine.Adopt(cfg, s.launcher, machine.Options{
+		InitialRestarts:    restarts,
+		InitialReloads:     reloads,
 		ID:                 id,
 		ClusterPreloadPath: s.clusterPreloadPath(),
 	}, h, startedAt)
@@ -321,6 +334,13 @@ func (s *Supervisor) List() []AppView {
 	return out
 }
 
+// CommittedList prevents a concurrent save from persisting a partially staged reload.
+func (s *Supervisor) CommittedList() []AppView {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	return s.List()
+}
+
 // Describe resolves one app's view (numeric pm_id or name).
 func (s *Supervisor) Describe(identifier string) (AppView, bool) {
 	s.mu.Lock()
@@ -413,13 +433,36 @@ func (s *Supervisor) resolveLocked(identifier string) (*machine.App, error) {
 // listen when that is longer) plus the retire (at most kill_timeout), both
 // logged per phase (see reloadTrace).
 func (s *Supervisor) ReloadIDs(ids []int) ([]int, error) {
+	return s.ReloadWithConfigs(ids, nil)
+}
+
+// ReloadConfig binds new settings to the incarnation selected by the caller.
+type ReloadConfig struct {
+	Serial uint64
+	Config config.App
+}
+
+type stagedReload struct {
+	readyPID         int
+	id               int
+	old, replacement *machine.App
+	exclusive        bool
+}
+
+// ReloadWithConfigs keeps old workers parked until the whole file passes.
+// Plain selector reloads retain their independent per-instance semantics.
+func (s *Supervisor) ReloadWithConfigs(ids []int, updates map[int]ReloadConfig) ([]int, error) {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
 	affected := make([]int, 0, len(ids))
 	var firstErr error
+	var staged []stagedReload
 	for _, id := range ids {
-		if err := s.reloadOne(id); err != nil {
+		if err := s.reloadOne(id, updates[id], &staged); err != nil {
+			if len(updates) > 0 {
+				return nil, errors.Join(fmt.Errorf("reload pm_id %d: %w", id, err), s.undoStaged(staged))
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("reload pm_id %d: %w", id, err)
 			}
@@ -427,14 +470,36 @@ func (s *Supervisor) ReloadIDs(ids []int) ([]int, error) {
 		}
 		affected = append(affected, id)
 	}
+	// Check every replacement again before retiring any original.
+	for _, r := range staged {
+		s.mu.Lock()
+		current := s.apps[r.id]
+		s.mu.Unlock()
+		snap := r.replacement.Snapshot()
+		if current != r.replacement || snap.Status != machine.StatusOnline || snap.Pid != r.readyPID {
+			return nil, errors.Join(fmt.Errorf("replacement pm_id %d changed before commit", r.id), s.undoStaged(staged))
+		}
+	}
+	for _, r := range staged {
+		firstErr = errors.Join(firstErr, s.retireParked(r.id, r.old))
+	}
 	return affected, firstErr
+}
+
+func (s *Supervisor) undoStaged(staged []stagedReload) error {
+	var err error
+	for i := len(staged) - 1; i >= 0; i-- {
+		r := staged[i]
+		err = errors.Join(err, s.rollbackReload(r.id, r.old, r.replacement, r.exclusive))
+	}
+	return err
 }
 
 // parkKey is the registry slot of a reload-parked old incarnation
 // (negative, hidden from List/resolve — PM2 parks at the "_old_<id>" key).
 func parkKey(id int) int { return -id - 1 }
 
-func (s *Supervisor) reloadOne(id int) (err error) {
+func (s *Supervisor) reloadOne(id int, update ReloadConfig, staged *[]stagedReload) (err error) {
 	opStart := time.Now()
 	var replStart, retireStart time.Time
 	inPlace := false
@@ -477,27 +542,40 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 		inPlace = true
 		fmt.Printf("pm0 daemon: reload pm_id %d: %s held without SO_REUSEPORT, restarting in place\n",
 			id, listenerList(held))
-		return old.Restart()
 	}
 
 	s.mu.Lock()
-	old = s.apps[id]
-	if old == nil {
+	if s.apps[id] != old || (update.Serial != 0 && s.serials[id] != update.Serial) {
 		s.mu.Unlock()
 		return ErrNotFound
 	}
 	cfg := old.Config()
-	prevRestarts := old.Snapshot().RestartTime
+	if update.Serial != 0 {
+		cfg = update.Config
+	}
+	prev := old.Snapshot()
 	// Construct before parking, and publish the replacement atomically with
 	// the park. No concurrent start can claim the temporarily empty slot.
 	replacement, buildErr := machine.New(cfg, s.launcher, machine.Options{
 		ID:                 id,
-		InitialRestarts:    prevRestarts + 1,
+		InitialRestarts:    prev.RestartTime + 1,
+		InitialReloads:     prev.Reloads + 1,
 		ClusterPreloadPath: s.clusterPreloadPath(),
 	})
 	if buildErr != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("build replacement: %w", buildErr)
+	}
+	if inPlace {
+		s.mu.Unlock()
+		if err := old.Stop(); err != nil {
+			return errors.Join(err, replacement.Delete())
+		}
+		s.mu.Lock()
+		if s.apps[id] != old {
+			s.mu.Unlock()
+			return errors.Join(ErrNotFound, replacement.Delete())
+		}
 	}
 	s.apps[parkKey(id)] = old
 	s.serials[parkKey(id)] = s.serials[id]
@@ -511,7 +589,7 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 	// Replacement at the same pm_id (PM2 reuses the id; the old worker
 	// rides the _old_ slot until it is retired).
 	if startErr != nil {
-		return errors.Join(fmt.Errorf("start replacement: %w", startErr), s.rollbackReload(id, old, replacement))
+		return errors.Join(fmt.Errorf("start replacement: %w", startErr), s.rollbackReload(id, old, replacement, inPlace))
 	}
 
 	// Gate: the replacement must be stable and serving before the old
@@ -526,6 +604,7 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 	}
 	start := time.Now()
 	var nextScan time.Time
+	var listeningPID int
 	for {
 		time.Sleep(50 * time.Millisecond)
 		s.mu.Lock()
@@ -540,10 +619,16 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 		snap := app.Snapshot()
 		switch snap.Status {
 		case machine.StatusOnline:
-			if time.Since(time.UnixMilli(snap.PmUptimeMs)) < minUptime {
-				break
+			// listen_timeout bounds binding, while min_uptime independently
+			// requires the same healthy process to stay up long enough.
+			stable := time.Since(time.UnixMilli(snap.PmUptimeMs)) >= minUptime
+			if !stable && time.Since(start)-minUptime > deadline {
+				return errors.Join(fmt.Errorf("replacement failed to stabilize"), s.rollbackReload(id, old, replacement, inPlace))
 			}
-			if !timedOut && time.Now().Before(nextScan) {
+			if !stable && (!timedOut || (listeningPID == snap.Pid && snap.Pid != 0)) {
+				continue
+			}
+			if time.Now().Before(nextScan) && !timedOut {
 				continue
 			}
 			// A listener scan reads the host's whole TCP table, which costs
@@ -558,22 +643,30 @@ func (s *Supervisor) reloadOne(id int) (err error) {
 			}
 			missing := missingListeners(oldListeners, replListeners)
 			if len(missing) == 0 {
+				if !stable {
+					listeningPID = snap.Pid
+					continue
+				}
 				retireStart = time.Now()
+				if update.Serial != 0 {
+					*staged = append(*staged, stagedReload{id: id, old: old, replacement: replacement, exclusive: inPlace, readyPID: snap.Pid})
+					return nil
+				}
 				return s.retireParked(id, old)
 			}
 			if timedOut {
 				return errors.Join(
 					fmt.Errorf("replacement not listening on %s within listen_timeout (%s); raise listen_timeout if the app needs longer to boot",
 						strings.Join(missing, ", "), deadline),
-					s.rollbackReload(id, old, replacement))
+					s.rollbackReload(id, old, replacement, inPlace))
 			}
 		case machine.StatusErrored, machine.StatusStopped:
 			// The replacement died and its policy parked it: restore the
-			// old (which never stopped serving).
-			return errors.Join(fmt.Errorf("replacement exited (%s)", snap.Status), s.rollbackReload(id, old, replacement))
+			// old worker, restarting it if the port was exclusive.
+			return errors.Join(fmt.Errorf("replacement exited (%s)", snap.Status), s.rollbackReload(id, old, replacement, inPlace))
 		}
 		if timedOut {
-			return errors.Join(fmt.Errorf("replacement not stable within listen_timeout"), s.rollbackReload(id, old, replacement))
+			return errors.Join(fmt.Errorf("replacement not stable within listen_timeout"), s.rollbackReload(id, old, replacement, inPlace))
 		}
 	}
 }
@@ -643,8 +736,8 @@ func (s *Supervisor) retireParked(id int, old *machine.App) error {
 // incarnation and registration serial under the same lock. If a user already
 // changed the slot, leave its successor alone and retire the parked worker.
 // The slot swap is atomic under s.mu; the replacement's kill path runs after
-// the lock is released (the old incarnation is already serving at id).
-func (s *Supervisor) rollbackReload(id int, old, replacement *machine.App) error {
+// the lock is released. An exclusive listener must then be started again.
+func (s *Supervisor) rollbackReload(id int, old, replacement *machine.App, restartOld bool) error {
 	s.mu.Lock()
 	if s.apps[id] != replacement {
 		s.mu.Unlock()
@@ -656,5 +749,9 @@ func (s *Supervisor) rollbackReload(id int, old, replacement *machine.App) error
 	delete(s.serials, parkKey(id))
 	s.bumpVersionLocked()
 	s.mu.Unlock()
-	return replacement.Delete()
+	err := replacement.Delete()
+	if restartOld {
+		err = errors.Join(err, old.Start())
+	}
+	return err
 }

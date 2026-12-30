@@ -90,3 +90,40 @@ func TestDeleteDuringReloadDoesNotRestoreOldWorker(t *testing.T) {
 	}
 	harness.WaitGone(t, before.Runtime.Pid, 3*time.Second, "parked worker after delete")
 }
+
+// A worker that restarts after passing its gate no longer has a validated
+// process, even if its actor reports online again when the batch commits.
+func TestBatchRollsBackWhenEarlierWorkerRestarts(t *testing.T) {
+	s := newSupervisor(t)
+	ids, err := s.StartApps([]config.App{
+		harness.SleepConfig(harness.UniqueName("first")),
+		harness.SleepConfig(harness.UniqueName("second")),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.List()
+	updates := make(map[int]ReloadConfig)
+	for i, v := range before {
+		cfg := v.Config
+		cfg.MinUptime = []time.Duration{100 * time.Millisecond, time.Second}[i]
+		updates[v.ID] = ReloadConfig{Serial: v.Serial, Config: cfg}
+	}
+	done := make(chan error, 1)
+	go func() { _, err := s.ReloadWithConfigs(ids, updates); done <- err }()
+	harness.WaitFor(t, 5*time.Second, "second worker staging", func() bool {
+		v, ok := s.Describe(strconv.Itoa(ids[1]))
+		return ok && v.Serial != before[1].Serial
+	})
+	if err := s.Restart(strconv.Itoa(ids[0])); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("committed a replacement that restarted after readiness")
+	}
+	for i, v := range s.List() {
+		if v.Runtime.Pid != before[i].Runtime.Pid {
+			t.Errorf("pm_id %d lost its original worker", v.ID)
+		}
+	}
+}

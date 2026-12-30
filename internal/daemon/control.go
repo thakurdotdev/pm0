@@ -20,7 +20,24 @@ import (
 	"github.com/pm0/pm0/internal/config"
 	"github.com/pm0/pm0/internal/proc"
 	"github.com/pm0/pm0/internal/store"
+	"github.com/pm0/pm0/internal/supervisor"
 )
+
+// resolveSpec validates a complete start or reload spec before touching live apps.
+func resolveSpec(sp *v1.ProcessSpec) (config.App, error) {
+	cfg := specToConfig(sp)
+	if cfg.Instances > maxInstances {
+		return cfg, fmt.Errorf("instances %d exceeds the limit of %d", cfg.Instances, maxInstances)
+	}
+	if cfg.Script == "" {
+		return cfg, fmt.Errorf("script is required")
+	}
+	cfg, err := config.WithResolvedExec(cfg)
+	if err == nil && cfg.ExecMode == "cluster" {
+		err = checkClusterRuntime(cfg)
+	}
+	return cfg, err
+}
 
 // StartProcess registers and starts one or more apps. Instances>1 expands
 // to <name>-0..<name>-N-1 taking consecutive pm_ids (§3.2). Spawn failures
@@ -29,28 +46,9 @@ import (
 func (s *Server) StartProcess(ctx context.Context, req *v1.StartProcessRequest) (*v1.StartProcessResponse, error) {
 	resp := &v1.StartProcessResponse{}
 	for _, sp := range req.GetSpecs() {
-		if n := sp.GetInstances(); n > maxInstances {
-			return nil, status.Errorf(codes.InvalidArgument, "start: instances %d exceeds the limit of %d", n, maxInstances)
-		}
-		cfg := specToConfig(sp)
-		if cfg.Script == "" {
-			return nil, status.Error(codes.InvalidArgument, "start: script is required")
-		}
-		// Interpreter resolution at registration: a missing interpreter
-		// fails loudly here, not at first spawn (compat rule: drift is loud).
-		resolved, err := config.WithResolvedExec(cfg)
+		cfg, err := resolveSpec(sp)
 		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("start %s: %v", cfg.Name, err))
-		}
-		cfg = resolved
-
-		// Fail fast on old Node: without reusePort support the first
-		// instance binds and every later one EADDRINUSEs (confusing
-		// partial success). Nothing is registered on this error.
-		if cfg.ExecMode == "cluster" {
-			if err := checkClusterRuntime(cfg); err != nil {
-				return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("start %s: %v", cfg.Name, err))
-			}
+			return nil, status.Errorf(codes.InvalidArgument, "start %s: %v", sp.GetName(), err)
 		}
 
 		var cfgs []config.App
@@ -71,6 +69,7 @@ func (s *Server) StartProcess(ctx context.Context, req *v1.StartProcessRequest) 
 			cfgs = make([]config.App, 0, cfg.Instances)
 			for i := 0; i < cfg.Instances; i++ {
 				c := cfg
+				c.ForkFamily = cfg.Name
 				c.Name = fmt.Sprintf("%s-%d", cfg.Name, i)
 				cfgs = append(cfgs, c)
 			}
@@ -178,23 +177,70 @@ func (s *Server) DeleteProcess(ctx context.Context, req *v1.DeleteProcessRequest
 // incarnation restored. Selector names resolve to the whole family (all
 // cluster instances / fork siblings), rolled in instance order.
 func (s *Server) ReloadProcess(ctx context.Context, req *v1.ReloadProcessRequest) (*v1.ReloadProcessResponse, error) {
-	views := s.resolveSelector(req.GetSelector())
-	if len(views) == 0 {
-		return nil, status.Error(codes.NotFound, "no matching app")
-	}
-	sort.Slice(views, func(i, j int) bool {
-		vi, vj := views[i], views[j]
-		if vi.Config.Instance != vj.Config.Instance {
-			return vi.Config.Instance < vj.Config.Instance
+	var ids []int
+	updates := make(map[int]supervisor.ReloadConfig)
+	changedLogs := make(map[int]bool)
+	specs := req.GetUpdatedSpecs()
+	if len(specs) == 0 {
+		views := s.resolveSelector(req.GetSelector())
+		if len(views) == 0 {
+			return nil, status.Error(codes.NotFound, "no matching app")
 		}
-		return vi.ID < vj.ID
-	})
-	ids := make([]int, 0, len(views))
-	for _, v := range views {
-		ids = append(ids, v.ID)
+		sort.SliceStable(views, func(i, j int) bool { return views[i].Config.Instance < views[j].Config.Instance })
+		for _, v := range views {
+			ids = append(ids, v.ID)
+		}
+	} else {
+		// Only explicit family membership can authorize overwriting a worker's
+		// entire config. A numeric suffix alone may belong to an unrelated app.
+		families := make(map[string][]supervisor.AppView)
+		for _, v := range s.sup.List() {
+			name := v.Config.ForkFamily
+			if name == "" {
+				name = v.Config.Name
+			}
+			families[name] = append(families[name], v)
+		}
+		for _, sp := range specs {
+			name := sp.GetName()
+			views := families[name]
+			if name == "" || len(views) == 0 {
+				return nil, status.Errorf(codes.NotFound, "reload: no registered family %q", name)
+			}
+			cfg, err := resolveSpec(sp)
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "reload %s: %v", name, err)
+			}
+			if cfg.Instances != len(views) {
+				return nil, status.Errorf(codes.InvalidArgument, "reload: %s has %d instances, config requests %d; use scale first", name, len(views), cfg.Instances)
+			}
+			sort.SliceStable(views, func(i, j int) bool { return views[i].Config.Instance < views[j].Config.Instance })
+			for _, v := range views {
+				if _, exists := updates[v.ID]; exists {
+					return nil, status.Errorf(codes.InvalidArgument, "reload: duplicate app %q", name)
+				}
+				old := v.Config
+				if cfg.Instances > 1 && old.ExecMode != cfg.ExecMode {
+					return nil, status.Error(codes.InvalidArgument, "reload: changing the execution mode of a multi-instance app requires a fresh start")
+				}
+				next := cfg
+				next.Name, next.Instance, next.ForkFamily = old.Name, old.Instance, old.ForkFamily
+				next = fillPaths(next, v.ID)
+				ids = append(ids, v.ID)
+				updates[v.ID] = supervisor.ReloadConfig{Serial: v.Serial, Config: next}
+				changedLogs[v.ID] = old.OutFile != next.OutFile || old.ErrorFile != next.ErrorFile ||
+					old.LogRotateMaxBytes != next.LogRotateMaxBytes || old.LogRotateRetain != next.LogRotateRetain
+			}
+		}
 	}
 	resp := &v1.ReloadProcessResponse{}
-	affected, err := s.sup.ReloadIDs(ids)
+	affected, err := s.sup.ReloadWithConfigs(ids, updates)
+	for _, id := range affected {
+		if changedLogs[id] {
+			s.closeRoute(id)
+			s.ensureRoutesFor([]int{id})
+		}
+	}
 	resp.AffectedPmIds = append(resp.AffectedPmIds, toI32(affected)...)
 	if err != nil {
 		return resp, status.Error(codes.Internal, fmt.Sprintf("reload: %v", err))
@@ -255,6 +301,7 @@ func (s *Server) ScaleProcess(ctx context.Context, req *v1.ScaleProcessRequest) 
 			if base.ExecMode == "cluster" {
 				c.Instance = maxIdx + i
 			} else {
+				c.ForkFamily = name
 				c.Name = fmt.Sprintf("%s-%d", name, maxIdx+i)
 			}
 			cfgs = append(cfgs, c)
@@ -323,6 +370,9 @@ func (s *Server) ListProcesses(ctx context.Context, req *v1.ListProcessesRequest
 		resp.Processes = append(resp.Processes, viewToProcessInfo(v, m, s.redactEnv))
 	}
 	s.cleanupMonitCache(live)
+	if req.GetCheckUpdates() {
+		resp.LatestVersion = s.releases.latest()
+	}
 	return resp, nil
 }
 
@@ -342,14 +392,14 @@ func (s *Server) DescribeProcess(ctx context.Context, req *v1.DescribeProcessReq
 // Save persists the current app set to dump.json (atomic, I4). Env is
 // redacted first when --redact-env is on (§4).
 func (s *Server) Save(ctx context.Context, req *v1.SaveRequest) (*v1.SaveResponse, error) {
-	views := s.sup.List()
+	views := s.sup.CommittedList()
 	dump := store.Dump{RedactEnv: s.redactEnv}
 	for _, v := range views {
 		cfg := v.Config
 		if s.redactEnv {
 			cfg.Env = redactConfigEnv(cfg.Env)
 		}
-		dump.Apps = append(dump.Apps, store.Entry{PMID: v.ID, App: cfg})
+		dump.Apps = append(dump.Apps, store.Entry{PMID: v.ID, App: cfg, Restarts: v.Runtime.RestartTime, Reloads: v.Runtime.Reloads})
 	}
 	if err := store.Save(dump); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -409,7 +459,7 @@ func (s *Server) adoptOrStartFromDump() (started, errored int) {
 			if terr != nil {
 				startEpoch = time.Now().UnixMilli()
 			}
-			if rerr := s.sup.RegisterAt(cfg, e.PMID, h, time.UnixMilli(startEpoch)); rerr == nil {
+			if rerr := s.sup.RegisterAt(cfg, e.PMID, h, time.UnixMilli(startEpoch), e.Restarts, e.Reloads); rerr == nil {
 				s.ensureRoutesFor([]int{e.PMID})
 				running[resurrectKey(cfg)] = true
 				started++
@@ -422,7 +472,7 @@ func (s *Server) adoptOrStartFromDump() (started, errored int) {
 	// No live tree (or adoption impossible): start fresh at the next id.
 	for _, e := range fresh {
 		cfg := clearAutoPaths(e.App, e.PMID)
-		ids, serr := s.sup.StartApps([]config.App{cfg}, fillPaths)
+		ids, serr := s.sup.RestoreApp(cfg, fillPaths, e.Restarts, e.Reloads)
 		if len(ids) == 1 && ids[0] >= 0 {
 			s.ensureRoutesFor(ids)
 		}

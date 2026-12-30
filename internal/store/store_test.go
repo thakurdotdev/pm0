@@ -182,3 +182,15 @@ func TestLogPathsStayInsideHome(t *testing.T) {
 		t.Errorf("plain name changed path: %s", out)
 	}
 }
+
+func TestLegacyForkFamily(t *testing.T) {
+	for _, tc := range []struct {
+		instances int
+		want      string
+	}{{1, ""}, {2, "web"}} {
+		entry := recordToApp(appRecord{Name: "web-1", ExecMode: "fork", Instances: tc.instances})
+		if entry.App.ForkFamily != tc.want {
+			t.Errorf("legacy instances %d: got %q", tc.instances, entry.App.ForkFamily)
+		}
+	}
+}

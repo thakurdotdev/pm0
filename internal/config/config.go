@@ -90,8 +90,9 @@ type App struct {
 	// Instance is this process's index inside a cluster group (0-based,
 	// NODE_APP_INSTANCE for the child; PM2 parity). Fork apps and
 	// fork-mode instance families keep 0 (they use <name>-<i> names).
-	Instance  int
-	Namespace string // row 8
+	Instance   int
+	ForkFamily string // base name only for generated fork siblings
+	Namespace  string // row 8
 
 	Cwd string // row 9: caller cwd by default (left "" → child inherits daemon cwd)
 

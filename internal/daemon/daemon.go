@@ -74,6 +74,7 @@ type Server struct {
 	// the per-app scans that made list O(apps × processes).
 	procSnapCache *procSnapshotCache
 
+	releases releaseCache
 	opsRecon *ops.Reconciler // M5 enforcers (memory/cron/health/watch)
 }
 

@@ -47,7 +47,7 @@
 //     even from errored/waiting.
 //
 // restart_time counts every relaunch (auto and manual) — corrected in M1
-// to match observed pm2 behavior (the ↺ column counts crash restarts too);
+// to match observed pm2 behavior (restart_time counts crash restarts too);
 // see docs/compat.md §2.2.
 package machine
 
@@ -98,6 +98,7 @@ type Snapshot struct {
 	Status           Status
 	Pid              int // 0 when not running
 	RestartTime      int // every relaunch (auto + manual), §2.2 as corrected
+	Reloads          int
 	UnstableRestarts int // consecutive restarts faster than min_uptime
 	CreatedAtMs      int64
 	// CreatedAtIsNull: observed pm2 nulls created_at when a crash loop
@@ -141,6 +142,7 @@ type Options struct {
 	// InitialRestarts seeds restart_time (cluster reload: PM2 counts the
 	// replacement as restart_time+1 of the worker it replaces).
 	InitialRestarts int
+	InitialReloads  int
 	// ClusterPreloadPath is the cluster preload (internal/cluster) written
 	// into PM0_HOME. Used only for ExecMode cluster launches; empty in
 	// unit tests skips the injection (fork apps never touch it).
@@ -172,6 +174,7 @@ type App struct {
 	status        Status
 	handle        *proc.Handle
 	pid           int
+	reloads       int
 	restarts      int
 	unstable      int
 	crashSeries   time.Time
@@ -270,6 +273,7 @@ func buildApp(cfg config.App, l *proc.Launcher, opts Options) (*App, error) {
 		created:     opts.Now(),
 		status:      StatusStopped,
 		restarts:    opts.InitialRestarts,
+		reloads:     opts.InitialReloads,
 		preloadPath: opts.ClusterPreloadPath,
 	}
 	return a, nil
@@ -909,6 +913,7 @@ func (a *App) Snapshot() Snapshot {
 		Status:           a.status,
 		Pid:              a.pid,
 		RestartTime:      a.restarts,
+		Reloads:          a.reloads,
 		UnstableRestarts: a.unstable,
 		CreatedAtMs:      a.created.UnixMilli(),
 		CreatedAtIsNull:  a.createdIsNull,

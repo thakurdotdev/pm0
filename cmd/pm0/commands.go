@@ -291,6 +291,11 @@ func cmdSelector(args []string, kind string) {
 	updateEnv := fs.Bool("update-env", false, "restart: re-read the current shell environment")
 	parallel := fs.Int("parallel", 1, "stop/restart/delete: concurrent per-app RPCs (e.g. --parallel 4); reload stays sequential")
 	parallelShort := fs.Int("p", 1, "shorthand for --parallel")
+	var only, profile string
+	if kind == "reload" {
+		fs.StringVar(&only, "only", "", "ecosystem app names, comma-separated")
+		fs.StringVar(&profile, "env", "", "ecosystem environment name")
+	}
 	flags, targets, _ := splitArgs(args, fs)
 	if err := fs.Parse(flags); err != nil {
 		os.Exit(2)
@@ -307,7 +312,21 @@ func cmdSelector(args []string, kind string) {
 	if n < 1 {
 		fatalf("%s: --parallel must be >= 1, got %d", kind, n)
 	}
-	c := mustDial()
+	var specs []*v1.ProcessSpec
+	if kind == "reload" {
+		for _, target := range targets {
+			if isEcosystemFile(target) && (fileExists(target) || filepath.Ext(target) != "") {
+				if len(targets) != 1 {
+					fatalf("reload: specify one ecosystem file")
+				}
+				specs = ecosystemSpecs(target, only, profile, nil)
+			}
+		}
+		if len(specs) == 0 && (only != "" || profile != "") {
+			fatalf("reload: --only and --env require an ecosystem file")
+		}
+	}
+	c := mustConnect(kind != "reload")
 	sel := selector(targets)
 	opStart := time.Now()
 	var err error
@@ -321,7 +340,11 @@ func cmdSelector(args []string, kind string) {
 		}
 		_, err = c.RestartN(sel, upd, n)
 	case "reload":
-		_, err = c.Reload(sel)
+		if len(specs) == 0 {
+			_, err = c.Reload(sel)
+			break
+		}
+		_, err = c.ReloadSpecs(specs)
 	case "delete":
 		_, err = c.DeleteN(sel, n)
 	}
@@ -449,12 +472,9 @@ func cmdList(args []string) {
 	if err := fs.Parse(mustFlags(fs, args)); err != nil {
 		os.Exit(2)
 	}
-	c := mustDial()
-	resp, err := c.List()
-	if err != nil {
+	if err := printProcessTable(mustConnect(false)); err != nil {
 		fatalf("list: %v", err)
 	}
-	client.WriteListTable(os.Stdout, resp.GetProcesses())
 }
 
 // cmdJlist implements `pm0 jlist` — the load-bearing JSON contract.
@@ -463,7 +483,7 @@ func cmdJlist(args []string) {
 	if err := fs.Parse(mustFlags(fs, args)); err != nil {
 		os.Exit(2)
 	}
-	c := mustDial()
+	c := mustConnect(false)
 	resp, err := c.List()
 	if err != nil {
 		fatalf("jlist: %v", err)
@@ -486,7 +506,7 @@ func cmdDescribe(args []string) {
 	if len(positional) != 1 {
 		fatalf("describe: usage: pm0 describe <name|pm_id>")
 	}
-	c := mustDial()
+	c := mustConnect(false)
 	resp, err := c.Describe(selector(positional))
 	if err != nil {
 		fatalf("describe: %v", err)
@@ -508,7 +528,7 @@ func cmdLogs(args []string) {
 		os.Exit(2)
 	}
 
-	c := mustDial()
+	c := mustConnect(false)
 	sel := selector(positional)
 	includeStderr := !*outOnly // default: both streams
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -777,7 +797,7 @@ func cmdPing(args []string) {
 	if err := fs.Parse(mustFlags(fs, args)); err != nil {
 		os.Exit(2)
 	}
-	c := mustDial()
+	c := mustConnect(false)
 	resp, err := c.Ping()
 	if err != nil {
 		fatalf("ping: %v", err)
@@ -792,12 +812,9 @@ func cmdPing(args []string) {
 // table as `pm0 list` (pm2 parity: mutating commands show the table).
 // A List failure never masks the mutation itself — it warns on stderr.
 func renderFreshList(c *client.Client) {
-	resp, err := c.List()
-	if err != nil {
+	if err := printProcessTable(c); err != nil {
 		fmt.Fprintf(os.Stderr, "pm0: list: %v\n", err)
-		return
 	}
-	client.WriteListTable(os.Stdout, resp.GetProcesses())
 }
 
 // formatElapsed renders op timing humanized: ms below 1s, s below 1m,
@@ -822,7 +839,11 @@ func formatElapsed(d time.Duration) string {
 }
 
 func mustDial() *client.Client {
-	c, err := dialDaemon()
+	return mustConnect(true)
+}
+
+func mustConnect(spawn bool) *client.Client {
+	c, err := dialDaemon(spawn)
 	if err != nil {
 		fatalf("%v", err)
 	}
